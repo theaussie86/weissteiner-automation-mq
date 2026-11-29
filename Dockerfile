@@ -6,10 +6,10 @@ COPY tsconfig.json ./
 COPY src ./src
 RUN npm run build
 
-# Agent-Worker (ADR-0012): eigenes Target fürs selbe Repo. Debian statt Alpine, weil gws,
+# Agent-Worker (ADR-0012): eigenes Target fürs selbe Repo. Debian trixie statt Alpine, weil gws (braucht glibc >= 2.39),
 # Claude Code und PyMuPDF glibc-Builds liefern. Steht vor runtime, damit `build: .` ohne
 # target weiter das runtime-Image baut.
-FROM node:24-bookworm-slim AS agent
+FROM node:24-trixie-slim AS agent
 ARG CLAUDE_CODE_VERSION=2.1.332
 ARG GWS_VERSION=0.22.5
 ARG PYMUPDF_VERSION=1.28.2
