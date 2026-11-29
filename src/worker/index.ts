@@ -11,6 +11,7 @@ import { sendCallback } from "../callback.js";
 import { getCredential, type Refresher } from "../credentials/store.js";
 import { refreshAccessToken } from "../credentials/providers/google.js";
 import type { JobContext } from "../jobs/registry.js";
+import { queueConcurrency } from "./concurrency.js";
 import "../jobs/all.js";
 
 const config = loadConfig();
@@ -111,7 +112,7 @@ const workers = config.WORKER_QUEUES.map(
         const payload = jobType.payloadSchema.parse(job.data?.payload ?? {});
         return jobType.process(payload, jobContext(job.data, { job, token }));
       },
-      { connection, concurrency: queueName === "media" ? 1 : 5 },
+      { connection, concurrency: queueConcurrency(queueName) },
     ),
 );
 

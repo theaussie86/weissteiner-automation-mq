@@ -5,7 +5,7 @@ import type { Redis } from "ioredis";
 import type { ContextEnqueue } from "./enqueue.js";
 import type { FailableJob } from "../worker/failure.js";
 
-export const QUEUES = ["media", "integrations"] as const;
+export const QUEUES = ["media", "integrations", "agents"] as const;
 export type QueueName = (typeof QUEUES)[number];
 
 // Worker-seitiger Kontext: Credential-Zugriff und DB für Jobs, die mehr brauchen
