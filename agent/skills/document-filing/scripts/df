@@ -1,0 +1,467 @@
+#!/usr/bin/env bash
+# df - Drive filing helper for the personal Google Workspace account.
+#
+# Wraps the `gws` CLI so the agent needs one command per step instead of four.
+# Every subcommand prints to stdout and exits non-zero on failure.
+set -uo pipefail
+
+ROOT_ID="1LmLCAkV1Q3gflt2rLEk8PAWfQyYFESt7"   # Dokumente Weissteiner
+INBOX_ID="1ON90Hkso8X69oJxAZREcx7p088oWN8p6" # 00 Posteingang
+
+# These documents live in the personal Google account. The shell profile exports
+# the business config dir by default, so it is overridden here rather than merely
+# defaulted: the config dir is what picks the client secret and stored
+# credentials, hence the account.
+#
+# Do not read a failure of this override as a loud one. Both profiles were set up
+# from the same OAuth client, and the token cache is keyed by that client - so a
+# config dir holding no credentials still resolves to a cached token and answers
+# with someone's Drive rather than an error. If a listing looks wrong rather than
+# empty, check `gws auth status` before suspecting the query.
+#
+# In the Hermes container a profile's terminal gets its own HOME and a PATH
+# without the volume's bin dir, so the gws binary installed there is added here.
+if ! command -v gws >/dev/null 2>&1 && [[ -x /opt/data/.local/bin/gws ]]; then
+  export PATH="$PATH:/opt/data/.local/bin"
+fi
+export GOOGLE_WORKSPACE_CLI_CONFIG_DIR="${DF_GWS_CONFIG_DIR:-$HOME/.config/gws-personal}"
+
+# Downloads, the OCR binary and the tree cache all land here. Agent sandboxes
+# usually grant write access to $TMPDIR only, so an unwritable ~/.cache is a
+# normal condition rather than an error - fall back instead of failing, because
+# the cache holds nothing that has to survive the run.
+CACHE="${DF_CACHE:-$HOME/.cache/document-filing}"
+WORK="$CACHE/work"
+if ! (mkdir -p "$WORK" && touch "$WORK/.writable") 2>/dev/null; then
+  CACHE="${TMPDIR:-/tmp}/document-filing"
+  WORK="$CACHE/work"
+  mkdir -p "$WORK" 2>/dev/null || { echo "df: no writable cache dir (tried \$DF_CACHE, ~/.cache, \$TMPDIR)" >&2; exit 1; }
+fi
+rm -f "$WORK/.writable"
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# The Hermes container has neither poppler nor Apple Vision. There df switches to
+# pdftool.py (PyMuPDF), and scans come back as PNGs for the agent's vision tool
+# instead of OCR text. DF_PYTHON points at the venv that has PyMuPDF installed.
+PDFTOOL=""
+if ! command -v pdftotext >/dev/null 2>&1; then
+  py="${DF_PYTHON:-/opt/data/.local/venvs/df/bin/python}"
+  [[ -x "$py" ]] || py=python3
+  PDFTOOL="$py $SELF_DIR/pdftool.py"
+fi
+
+die() { echo "df: $*" >&2; exit 1; }
+# Read-only Drive queries. gws answers an expired token with an HTTP-style JSON
+# error body instead of a non-zero exit, and that body has no "files" key - so a
+# caller that only looks at "files" reports an empty folder when the truth is a
+# dead session. Every error therefore aborts here, loudly, before any listing is
+# printed.
+gws_json() {
+  local errfile; errfile=$(mktemp "${TMPDIR:-/tmp}/df.XXXXXX") || die "cannot create temp file in ${TMPDIR:-/tmp}"
+  local out rc
+  out=$(gws "$@" 2>"$errfile"); rc=$?
+  local err; err=$(cat "$errfile"); rm -f "$errfile"
+  if (( rc != 0 )) || [[ -z "$out" ]] || grep -q '"error"' <<<"$out"; then
+    [[ -n "$out" ]] && echo "$out" >&2
+    [[ -n "$err" ]] && echo "$err" >&2
+    if grep -qE 'invalid_grant|authError|Authentication failed' <<<"$out$err"; then
+      echo "df: Google-Login abgelaufen. Neu anmelden mit:" >&2
+      echo "    GOOGLE_WORKSPACE_CLI_CONFIG_DIR=$GOOGLE_WORKSPACE_CLI_CONFIG_DIR gws auth login" >&2
+    fi
+    die "Drive-Abfrage fehlgeschlagen"
+  fi
+  printf '%s' "$out"
+}
+
+# gws writes progress lines such as "Using keyring backend: keyring" to stderr.
+# Merging the two streams with 2>&1 corrupts the JSON body, so writing commands
+# keep them apart: stdout lands in GWS_OUT, stderr in GWS_ERR.
+GWS_OUT=""; GWS_ERR=""
+run_gws() {
+  # A bare `mktemp` ignores $TMPDIR on macOS and uses the confstr per-user temp
+  # dir under /var/folders, which a sandbox does not grant. An explicit template
+  # keeps the file where the caller is actually allowed to write.
+  local errfile; errfile=$(mktemp "${TMPDIR:-/tmp}/df.XXXXXX") || die "cannot create temp file in ${TMPDIR:-/tmp}"
+  GWS_OUT=$(gws "$@" 2>"$errfile"); local rc=$?
+  GWS_ERR=$(cat "$errfile"); rm -f "$errfile"
+  return $rc
+}
+
+# A write succeeded only if Drive echoed the object back. Checking for an
+# "error" key alone would silently pass an empty body.
+gws_result() {
+  local what="$1"
+  if [[ -z "$GWS_OUT" ]] || grep -q '"error"' <<<"$GWS_OUT"; then
+    [[ -n "$GWS_OUT" ]] && echo "$GWS_OUT" >&2
+    [[ -n "$GWS_ERR" ]] && echo "$GWS_ERR" >&2
+    die "$what failed"
+  fi
+  python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception as e:
+    sys.exit("df: unerwartete Antwort von Drive: %s" % e)
+print("OK  " + d.get("name","?") + "\t" + d.get("id","?"))
+' <<<"$GWS_OUT" || die "$what: response could not be parsed"
+}
+
+# ---------------------------------------------------------------- inbox
+cmd_inbox() {
+  local body; body=$(gws_json drive files list --params "{\"q\": \"'$INBOX_ID' in parents and trashed=false\", \"pageSize\": 200, \"fields\": \"files(id,name,mimeType,size,createdTime)\", \"orderBy\": \"createdTime\"}") || exit 1
+  printf '%s' "$body" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit("df: could not parse Drive response - is the personal account still authorised?")
+files = d.get("files", [])
+if not files:
+    print("(Posteingang ist leer)")
+    sys.exit(0)
+print("ID\tNAME\tMIME\tBYTES")
+for f in files:
+    print("\t".join([f["id"], f.get("name",""), f.get("mimeType",""), str(f.get("size",""))]))
+'
+}
+
+# ---------------------------------------------------------------- tree
+# One flat query for every folder in the account, then the paths are rebuilt
+# locally. Walking parent by parent needed a request per folder and was too slow
+# to go deep, which hid folders like 08 Steuer/2025/04b_Gewerbe_Christoph/
+# 05_Gewerbesteuer. Full paths are printed rather than indentation because names
+# repeat across years and an indented list is easy to misread.
+cmd_tree() {
+  local cache_file="$CACHE/tree.txt"
+  if [[ "${1:-}" != "--refresh" && -s "$cache_file" ]]; then
+    # GNU first: on Linux `stat -f` means filesystem status and succeeds with junk.
+    local mtime; mtime=$(stat -c %Y "$cache_file" 2>/dev/null || stat -f %m "$cache_file")
+    local age=$(( $(date +%s) - mtime ))
+    if (( age < 86400 )); then cat "$cache_file"; return 0; fi
+  fi
+  gws drive files list --page-all --page-limit 20 \
+      --params '{"q": "mimeType='"'"'application/vnd.google-apps.folder'"'"' and trashed=false", "pageSize": 1000, "fields": "nextPageToken,files(id,name,parents)"}' 2>/dev/null \
+  | ROOT_ID="$ROOT_ID" python3 -c '
+import json, os, sys
+root = os.environ["ROOT_ID"]
+folders = {}
+for line in sys.stdin:                     # --page-all emits one JSON object per page
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        page = json.loads(line)
+    except Exception:
+        continue
+    if "error" in page:
+        sys.exit("df: Drive-Fehler: %s" % page["error"].get("message", page["error"]))
+    for f in page.get("files", []):
+        folders[f["id"]] = (f.get("name",""), (f.get("parents") or [None])[0])
+
+kids = {}
+for fid, (name, parent) in folders.items():
+    kids.setdefault(parent, []).append(fid)
+
+rows = []
+def walk(fid, prefix):
+    for cid in sorted(kids.get(fid, []), key=lambda c: folders[c][0]):
+        path = prefix + folders[cid][0]
+        rows.append((path, cid))
+        walk(cid, path + "/")
+walk(root, "")
+if not rows:
+    sys.exit("df: no folders found under the root - check the account and ROOT_ID")
+for path, fid in rows:
+    print(path + "\t" + fid)
+' > "$cache_file.tmp"
+  if [[ -s "$cache_file.tmp" ]]; then mv "$cache_file.tmp" "$cache_file"; else rm -f "$cache_file.tmp"; die "tree build failed"; fi
+  cat "$cache_file"
+}
+
+# ---------------------------------------------------------------- ls
+# What is already in a target folder. Worth a look before filing: existing files
+# show the naming convention that folder actually uses, and reveal when a scan
+# duplicates a digital original that is already there.
+cmd_ls() {
+  local folder="${1:-}"
+  [[ -n "$folder" ]] || die "usage: df ls <folderId>"
+  local body; body=$(gws_json drive files list --params "{\"q\": \"'$folder' in parents and trashed=false\", \"pageSize\": 200, \"fields\": \"files(id,name,mimeType,size)\", \"orderBy\": \"name\"}") || exit 1
+  printf '%s' "$body" | python3 -c '
+import json, sys
+try: d = json.load(sys.stdin)
+except Exception: sys.exit("df: could not parse Drive response")
+files = d.get("files", [])
+if not files:
+    print("(Ordner ist leer)"); sys.exit(0)
+for f in files:
+    kind = "DIR " if f.get("mimeType","").endswith("folder") else "FILE"
+    print("\t".join([kind, f["id"], f.get("name","")]))
+'
+}
+
+# ---------------------------------------------------------------- find
+# Searches file names across the whole Drive. `df ls` only sees one folder, which
+# misses the common case: the scan duplicates a digital original that was filed
+# somewhere else months ago.
+cmd_find() {
+  local q="${1:-}"
+  [[ -n "$q" ]] || die "usage: df find <suchbegriff>"
+  local esc; esc=$(python3 -c 'import sys; print(sys.argv[1].replace("\\","\\\\").replace("'"'"'","\\'"'"'"))' "$q")
+  local body; body=$(gws_json drive files list --params "{\"q\": \"name contains '$esc' and trashed=false\", \"pageSize\": 50, \"fields\": \"files(id,name,mimeType,parents)\"}") || exit 1
+  printf '%s' "$body" | python3 -c '
+import json, sys
+try: d = json.load(sys.stdin)
+except Exception: sys.exit("df: could not parse Drive response")
+files = [f for f in d.get("files", []) if not f.get("mimeType","").endswith("folder")]
+if not files:
+    print("(nichts gefunden)"); sys.exit(0)
+for f in files:
+    print("\t".join([f["id"], f.get("name",""), (f.get("parents") or ["?"])[0]]))
+'
+}
+
+# ---------------------------------------------------------------- mkdir
+cmd_mkdir() {
+  local parent="${1:-}" name="${2:-}"
+  [[ -n "$parent" && -n "$name" ]] || die "usage: df mkdir <parentId> <name>"
+  local body
+  body=$(python3 -c 'import json,sys; print(json.dumps({"name": sys.argv[1], "mimeType": "application/vnd.google-apps.folder", "parents": [sys.argv[2]]}))' "$name" "$parent")
+  run_gws drive files create --json "$body" --params '{"fields": "id,name"}'
+  gws_result "mkdir"
+}
+
+# ---------------------------------------------------------------- read
+# Scans from the scanner have no text layer, so OCR is the normal path;
+# pdftotext only helps for digital PDFs (invoices mailed as PDF, bank statements).
+ensure_ocr_bin() {
+  local bin="$CACHE/ocr" src="$SELF_DIR/ocr.swift"
+  [[ -f "$src" ]] || die "missing $src"
+  if [[ ! -x "$bin" || "$src" -nt "$bin" ]]; then
+    swiftc -O -o "$bin" "$src" 2>/dev/null || die "could not compile ocr.swift (needs Xcode Command Line Tools)"
+  fi
+  echo "$bin"
+}
+
+fetch_pdf() {
+  local file_id="$1" pdf="$WORK/$1.pdf"
+  if [[ ! -s "$pdf" ]]; then
+    ( cd "$WORK" && gws drive files get --params "{\"fileId\": \"$file_id\", \"alt\": \"media\"}" --output "$file_id.pdf" >/dev/null 2>&1 )
+  fi
+  [[ -s "$pdf" ]] || die "download failed for $file_id"
+  echo "$pdf"
+}
+
+# Linux path: same header lines as the macOS path, but a scan yields page images
+# rather than OCR text. The agent then looks at them with its vision tool.
+read_with_pdftool() {
+  local pdf="$1" file_id="$2" want_all="$3"
+  echo "PDF: $pdf"
+  local pages; pages=$($PDFTOOL pages "$pdf") || die "PDF konnte nicht geöffnet werden: $pdf"
+  echo "PAGES: $pages"
+
+  local text; text=$($PDFTOOL text "$pdf" 2>/dev/null)
+  if [[ $(printf '%s' "$text" | tr -d '[:space:]' | wc -c) -gt 80 ]]; then
+    echo "SOURCE: embedded text layer"
+    echo "---"
+    printf '%s\n' "$text"
+    return 0
+  fi
+
+  rm -f "$WORK/$file_id"-p-*.png
+  local numbers
+  if [[ "$want_all" == "--all" || "$pages" -le 4 ]]; then
+    numbers=$(seq 1 "$pages")
+    echo "SOURCE: SCAN (kein Textlayer, alle $pages Seiten als Bild)"
+  else
+    numbers="1 2 3 $pages"
+    echo "SOURCE: SCAN (kein Textlayer, Seiten 1-3 und $pages von $pages als Bild; 'df read $file_id --all' fuer alle)"
+  fi
+  echo "Seitenbilder mit dem Vision-Tool lesen:"
+  echo "---"
+  # shellcheck disable=SC2086
+  $PDFTOOL render "$pdf" "$WORK/$file_id-p" $numbers || die "Rendern fehlgeschlagen"
+}
+
+cmd_read() {
+  local file_id="${1:-}" want_all="${2:-}"
+  [[ -n "$file_id" ]] || die "usage: df read <fileId> [--all]"
+  local pdf; pdf=$(fetch_pdf "$file_id") || exit 1
+
+  if [[ -n "$PDFTOOL" ]]; then read_with_pdftool "$pdf" "$file_id" "$want_all"; return; fi
+
+  echo "PDF: $pdf"
+  local pages; pages=$(pdfinfo "$pdf" 2>/dev/null | awk '/^Pages/{print $2}')
+  : "${pages:=1}"
+  echo "PAGES: $pages"
+
+  local text; text=$(pdftotext -q "$pdf" - 2>/dev/null)
+  if [[ $(printf '%s' "$text" | tr -d '[:space:]' | wc -c) -gt 80 ]]; then
+    echo "SOURCE: embedded text layer"
+    echo "---"
+    printf '%s\n' "$text"
+    return 0
+  fi
+
+  local ocr_bin; ocr_bin=$(ensure_ocr_bin) || exit 1
+  rm -f "$WORK/$file_id"-p-*.png
+
+  # Sender, date and subject of German correspondence sit on page one, so the
+  # front pages carry the filing decision. The last page is included too because
+  # contracts and multi-page notices keep the signature date there. --all renders
+  # everything when the middle of a document matters.
+  local rendered=()
+  if [[ "$want_all" == "--all" || "$pages" -le 4 ]]; then
+    pdftoppm -r 200 -png "$pdf" "$WORK/$file_id-p" 2>/dev/null
+    echo "SOURCE: OCR (scan, alle $pages Seiten)"
+  else
+    pdftoppm -r 200 -png -f 1 -l 3 "$pdf" "$WORK/$file_id-p" 2>/dev/null
+    pdftoppm -r 200 -png -f "$pages" -l "$pages" "$pdf" "$WORK/$file_id-p" 2>/dev/null
+    echo "SOURCE: OCR (scan, Seiten 1-3 und $pages von $pages; 'df read $file_id --all' fuer alle)"
+  fi
+  echo "---"
+  local ocr_text; ocr_text=$("$ocr_bin" "$WORK/$file_id"-p-*.png)
+  # Vision needs to reach the system text-recognition service. Inside an agent
+  # sandbox that call is denied and returns an empty result with exit code 0,
+  # which otherwise looks exactly like an unreadable scan and invites filing a
+  # document nobody read. Say so instead.
+  if [[ $(printf '%s' "$ocr_text" | tr -d '[:space:]' | wc -c) -lt 20 ]]; then
+    echo "OCR lieferte keinen Text. Entweder ist der Scan leer, oder die Vision-Texterkennung"
+    echo "wurde blockiert (typisch in einer Sandbox - dann ausserhalb der Sandbox erneut lesen)."
+    echo "Alternativ die PDF-Datei aus der PDF:-Zeile mit dem Read-Tool visuell lesen."
+    return 0
+  fi
+  printf '%s\n' "$ocr_text"
+}
+
+# ---------------------------------------------------------------- split
+# Scanners happily merge two documents into one file. Splitting keeps each
+# document findable under its own name instead of hiding one inside the other.
+cmd_split() {
+  local file_id="${1:-}"; shift || true
+  [[ -n "$file_id" && $# -gt 0 ]] || die "usage: df split <fileId> <von-bis> [<von-bis> ...]   (z.B. df split ID 1-5 6-8)"
+  local pdf; pdf=$(fetch_pdf "$file_id") || exit 1
+  local i=0
+  for range in "$@"; do
+    i=$((i+1))
+    local from="${range%%-*}" to="${range##*-}"
+    [[ "$from" =~ ^[0-9]+$ && "$to" =~ ^[0-9]+$ ]] || die "bad range '$range' (erwartet: 1-5)"
+    local out="$WORK/${file_id}-teil$i.pdf"
+    if [[ -n "$PDFTOOL" ]]; then
+      $PDFTOOL split "$pdf" "$from" "$to" "$out" || die "split failed"
+      echo "TEIL$i  Seiten $from-$to  $out"
+      continue
+    fi
+    rm -f "$WORK/sep-"*.pdf
+    pdfseparate -f "$from" -l "$to" "$pdf" "$WORK/sep-%d.pdf" 2>/dev/null || die "pdfseparate failed"
+    # The page list is built by counting rather than globbing: a shell glob sorts
+    # sep-10.pdf before sep-2.pdf and would silently shuffle the pages of any
+    # document longer than nine pages.
+    local parts=() p
+    for (( p=from; p<=to; p++ )); do
+      [[ -s "$WORK/sep-$p.pdf" ]] || die "Seite $p fehlt nach pdfseparate"
+      parts+=("$WORK/sep-$p.pdf")
+    done
+    pdfunite "${parts[@]}" "$out" 2>/dev/null || die "pdfunite failed"
+    rm -f "$WORK/sep-"*.pdf
+    echo "TEIL$i  Seiten $from-$to  $out"
+  done
+  echo "Hochladen mit: df upload <lokalerPfad> <name> <zielOrdnerId>"
+}
+
+# ---------------------------------------------------------------- upload
+cmd_upload() {
+  local path="${1:-}" name="${2:-}" target="${3:-}"
+  [[ -n "$path" && -n "$name" && -n "$target" ]] || die "usage: df upload <localPath> <name> <targetFolderId>"
+  [[ -s "$path" ]] || die "no such file: $path"
+  local abs; abs=$(cd "$(dirname "$path")" && pwd)/$(basename "$path")
+  local body
+  body=$(python3 -c 'import json,sys; print(json.dumps({"name": sys.argv[1], "parents": [sys.argv[2]]}))' "$name" "$target")
+  # gws rejects --upload paths outside the current directory, hence the cd.
+  cd "$(dirname "$abs")" || die "cannot enter $(dirname "$abs")"
+  run_gws drive files create --upload "$(basename "$abs")" --upload-content-type application/pdf --json "$body" --params '{"fields": "id,name"}'
+  gws_result "upload"
+}
+
+# ---------------------------------------------------------------- file
+# Rename and move in a single PATCH so a document can never end up renamed but
+# still sitting in the inbox.
+cmd_file() {
+  local file_id="${1:-}" new_name="${2:-}" target="${3:-}"
+  [[ -n "$file_id" && -n "$new_name" && -n "$target" ]] || die "usage: df file <fileId> <newName> <targetFolderId>"
+  run_gws drive files update \
+        --params "{\"fileId\": \"$file_id\", \"addParents\": \"$target\", \"removeParents\": \"$INBOX_ID\", \"fields\": \"id,name,parents\"}" \
+        --json "{\"name\": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$new_name")}"
+  gws_result "move" >/dev/null
+  echo "OK  $new_name  -> $target"
+}
+
+# ---------------------------------------------------------------- move
+# Corrects an earlier filing decision. `df file` hardcodes the inbox as the old
+# parent, so it fails once a document has left the inbox; this takes the source
+# folder explicitly.
+cmd_move() {
+  local file_id="${1:-}" from="${2:-}" target="${3:-}" new_name="${4:-}"
+  [[ -n "$file_id" && -n "$from" && -n "$target" ]] || die "usage: df move <fileId> <vonOrdnerId> <nachOrdnerId> [neuerName]"
+  if [[ -n "$new_name" ]]; then
+    run_gws drive files update \
+          --params "{\"fileId\": \"$file_id\", \"addParents\": \"$target\", \"removeParents\": \"$from\", \"fields\": \"id,name,parents\"}" \
+          --json "{\"name\": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$new_name")}"
+  else
+    run_gws drive files update \
+          --params "{\"fileId\": \"$file_id\", \"addParents\": \"$target\", \"removeParents\": \"$from\", \"fields\": \"id,name,parents\"}"
+  fi
+  gws_result "move" >/dev/null
+  echo "OK  ${new_name:-$file_id}  -> $target"
+}
+
+# ---------------------------------------------------------------- rename
+# Renames without moving. `df file` always drops the inbox parent, which is wrong
+# for anything already filed - folders included.
+cmd_rename() {
+  local file_id="${1:-}" new_name="${2:-}"
+  [[ -n "$file_id" && -n "$new_name" ]] || die "usage: df rename <fileId> <newName>"
+  run_gws drive files update --params "{\"fileId\": \"$file_id\", \"fields\": \"id,name\"}" \
+        --json "{\"name\": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$new_name")}"
+  gws_result "rename"
+}
+
+# ---------------------------------------------------------------- trash
+cmd_trash() {
+  local file_id="${1:-}"
+  [[ -n "$file_id" ]] || die "usage: df trash <fileId>"
+  run_gws drive files update --params "{\"fileId\": \"$file_id\", \"fields\": \"id,name,trashed\"}" --json '{"trashed": true}'
+  gws_result "trash" >/dev/null
+  echo "OK  in den Papierkorb: $file_id"
+}
+
+case "${1:-}" in
+  inbox)  shift; cmd_inbox "$@" ;;
+  tree)   shift; cmd_tree "$@" ;;
+  ls)     shift; cmd_ls "$@" ;;
+  find)   shift; cmd_find "$@" ;;
+  mkdir)  shift; cmd_mkdir "$@" ;;
+  read)   shift; cmd_read "$@" ;;
+  split)  shift; cmd_split "$@" ;;
+  upload) shift; cmd_upload "$@" ;;
+  file)   shift; cmd_file "$@" ;;
+  move)   shift; cmd_move "$@" ;;
+  rename) shift; cmd_rename "$@" ;;
+  trash)  shift; cmd_trash "$@" ;;
+  *) cat >&2 <<'USAGE'
+df - Drive filing helper (persoenliches Google-Konto)
+
+  df inbox                                  Inhalt von 00 Posteingang als TSV
+  df tree [--refresh]                       kompletter Ordnerbaum, volle Pfade + IDs (1 Tag gecacht)
+  df ls <folderId>                          Inhalt eines Ordners (Namenskonvention abgucken)
+  df find <suchbegriff>                     Dateinamen im ganzen Drive suchen (Duplikate finden)
+  df mkdir <parentId> <name>                neuen Ordner anlegen
+  df read <fileId> [--all]                  PDF holen und Text extrahieren (OCR bei Scans)
+  df split <fileId> <1-5> [<6-8> ...]       PDF lokal in Teildokumente zerlegen
+  df upload <lokalerPfad> <name> <ordnerId> lokale Datei nach Drive hochladen
+  df file <fileId> <name> <ordnerId>        umbenennen und aus dem Posteingang verschieben
+  df move <fileId> <vonId> <nachId> [name]  bereits abgelegte Datei umhaengen (Korrektur)
+  df rename <fileId> <name>                 nur umbenennen (auch Ordner)
+  df trash <fileId>                         Datei in den Papierkorb legen
+USAGE
+    exit 1 ;;
+esac

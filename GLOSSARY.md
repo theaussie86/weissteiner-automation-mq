@@ -18,10 +18,18 @@ _Avoid_: Job-Klasse, Endpoint
 Das Verzeichnis aller Job-Typen; einzige Quelle für API-Validierung, Worker-Dispatch und Doku.
 
 **Queue**:
-Ein nach Job-Art geschnittener BullMQ-Kanal (`media`, `integrations`, später `flows`). Mandant/Quelle ist Job-Attribut, nie eigene Queue.
+Ein nach Job-Art geschnittener BullMQ-Kanal (`media`, `integrations`, `agents`, später `flows`). Mandant/Quelle ist Job-Attribut, nie eigene Queue.
 
 **Worker**:
 Ein Container, der Jobs aus per Env-Var zugewiesenen Queues konsumiert. Queue-agnostischer Code; Spezialisierung ist Betriebsentscheidung.
+
+**Agent-Job**:
+Ein Job, dessen Processor einen KI-Agent (Claude Code headless) mit festem Prompt und Skill laufen lässt, statt die Arbeit selbst im Code zu tun. Läuft in der Queue `agents` auf dem **Agent-Worker** (ADR-0012).
+_Avoid_: Agent-Task, Bot-Job
+
+**Agent-Worker**:
+Der Worker-Container für die Queue `agents`: gleicher Code wie der **Worker**, eigenes Image-Target mit Agent-Werkzeugen. Der Container ist die Sandbox des Agents.
+_Avoid_: Runner (reserviert für einen späteren externen Ausführungsort, z.B. Daytona)
 
 **Flow**:
 Ein mehrstufiger Ablauf aus verketteten Jobs (BullMQ Parent-Child). Ablöse-Ziel für n8n-Workflows.
@@ -86,6 +94,7 @@ Der Zeitpunkt, ab dem ein Consumer (oder der letzte) vom Legacy-Dienst bzw. eine
 - Ein **Job-Typ** gehört zu genau einer **Queue**; ein **Worker** konsumiert eine oder mehrere **Queues**
 - Ein **Job** referenziert null bis n **Credentials** aus dem **Credential Store**
 - Ein **Flow** besteht aus mehreren verketteten **Jobs**
+- Ein **Agent-Job** läuft nur auf dem **Agent-Worker**; sein Ergebnis geht als Folge-Job weiter (z.B. `slack.post-message`)
 - Ein **Schedule** reicht zeitgesteuert **Jobs** eines **Job-Typs** ein; er ersetzt externe Scheduler (pg_cron, Trigger.dev) und gehört einem **Consumer**
 - Jeder **Job** landet im **Job-Archiv**; Datei-Ergebnisse werden als **Temp-URL** ausgeliefert, optional zusätzlich per **Callback** gemeldet
 

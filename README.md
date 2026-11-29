@@ -27,7 +27,7 @@ Consumer (n8n, Zapier, Dienste)
 └──────────────────┘
 ```
 
-Ein Docker-Image, drei Entrypoints (`api`, `worker`, `board`) — siehe ADR-0006. Queues nach Job-Art (`media`, `integrations`), Mandant ist Job-Attribut (ADR-0003, ADR-0007).
+Ein Docker-Image, drei Entrypoints (`api`, `worker`, `board`) — siehe ADR-0006. Dazu das Image-Target `agent` für den Service `agent-worker` (Queue `agents`, Claude Code + gws + PyMuPDF, ADR-0012). Queues nach Job-Art (`media`, `integrations`), Mandant ist Job-Attribut (ADR-0003, ADR-0007).
 
 ## API
 
@@ -61,7 +61,7 @@ curl "https://mq.weissteiner-automation.com/admin/jobs?tenant=wachmacherei&statu
 | `GET /admin/schedules` | Admin-Key | Schedules auflisten |
 | `DELETE /admin/schedules/:name` | Admin-Key | Schedule + BullMQ-Scheduler entfernen |
 
-**Job-Typen**: `integrations.ping` (Smoke-Test), `media.extract-audio` (MP3, Legacy-Defaults 128k/22.05kHz), `media.thumbnail` (JPEG/PNG-Frame), `pinfinity.cleanup-published-images` (löscht Bilder längst veröffentlichter Pins aus Pinfinitys Supabase Storage; Payload `{ supabaseCredential, dryRun? }`), `slack.post-message` (Text an einen Slack Incoming Webhook; Payload `{ slackCredential, text }`, Credential `{provider:"apikey", data:{webhookUrl}}`). Registry: `src/jobs/`.
+**Job-Typen**: `integrations.ping` (Smoke-Test), `media.extract-audio` (MP3, Legacy-Defaults 128k/22.05kHz), `media.thumbnail` (JPEG/PNG-Frame), `pinfinity.cleanup-published-images` (löscht Bilder längst veröffentlichter Pins aus Pinfinitys Supabase Storage; Payload `{ supabaseCredential, dryRun? }`), `slack.post-message` (Text an einen Slack Incoming Webhook; Payload `{ slackCredential, text }`, Credential `{provider:"apikey", data:{webhookUrl}}`), `agents.document-filing` (tägliche Dokumentenablage per Claude Code headless auf dem `agent-worker`, Bericht als `slack.post-message`; Payload `{ claudeCredential?, gwsCredential?, slackCredential?, model? }` mit Defaults `claude-subscription`, `gws-personal`, `slack-ablage`, `sonnet`; ADR-0012). Registry: `src/jobs/`.
 
 **Totmannschalter mit `slack.post-message`**: Nach jedem erfolgreichen Lauf `POST /jobs` mit fester `jobId`, `delay` (z.B. 26 h in ms) und `onExisting: "replace"` - das schiebt den Alarm nach hinten. Bleibt der nächste Erfolg aus, läuft der verzögerte Job los und meldet das Ausbleiben einmal. Fehler meldet der Consumer sofort mit einem zweiten Aufruf ohne `delay`.
 
@@ -108,6 +108,7 @@ auf `reauth_required` - Connect-Flow erneut durchlaufen.
 - Coolify-Projekt „Weissteiner Automation BullMQ": `mq-postgres`, `mq-redis` (managed, ADR-0005), `mq-app` (Compose: api/worker/board).
 - App-Secrets (`ADMIN_KEY`, `URL_SIGNING_SECRET`, `PUBLIC_BASE_URL`, DB-URLs) liegen in den Coolify-Env-Vars; lokal gespiegelt in der macOS-Keychain (`security find-generic-password -s mq-prod-admin-key -w`, analog `mq-prod-api-key-cwe-internal`, `mq-url-signing-secret`, `mq-coolify-api-token`).
 - Env-Vars per API statt UI pflegen: `PATCH https://coolify.cweissteiner.de/api/v1/applications/<uuid>/envs` mit dem Coolify-Token.
+- **Agent-Worker** (ADR-0012): Credentials `claude-subscription` (`{provider:"apikey", data:{token}}`, aus `claude setup-token`), `gws-personal` (`{provider:"apikey", data:{files:{<Dateiname>: <base64>}}}`, Inhalt eines gws-Config-Ordners, `project_id` darf nicht in `client_secret.json` stehen) und `slack-ablage` (Webhook). Skill-Kopie unter `agent/skills/`, Quelle ist `wa-executive-assistant/.agents/skills/`.
 - Bull Board Production: `ssh -N mq-board`, dann `http://localhost:5100`.
 - Ergebnis-Dateien: Shared Volume `mq-files`, stündlicher Cleanup-Job löscht nach 24h (ADR-0004).
 
