@@ -38,6 +38,36 @@ services:
     volumes:
       - mq-files:/data/files
 
+  # Agent-Jobs (ADR-0012): eigenes Image-Target mit Claude Code, gws und PyMuPDF. Der
+  # Container ist die Sandbox: kein Docker-Socket, keine Host-Mounts, kein Volume,
+  # RAM- und Prozess-Limit. Der Agent selbst läuft unter UID 10001.
+  agent-worker:
+    build:
+      context: .
+      target: agent
+    command: ["node", "dist/worker/index.js"]
+    environment:
+      - NODE_ENV=production
+      - REDIS_URL=${REDIS_URL}
+      - DATABASE_URL=${DATABASE_URL}
+      - WORKER_QUEUES=agents
+      - CREDENTIAL_MASTER_KEY=${CREDENTIAL_MASTER_KEY}
+    mem_limit: 1536m
+    pids_limit: 256
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - KILL
+      - SETUID
+      - SETGID
+    security_opt:
+      - no-new-privileges:true
+    # Laufender Agent-Lauf (max. 15 min) soll bei Redeploy nicht hart sterben.
+    stop_grace_period: 30s
+
   board:
     build: .
     command: ["node", "dist/board/index.js"]

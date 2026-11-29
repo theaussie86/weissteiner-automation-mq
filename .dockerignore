@@ -4,3 +4,4 @@ dist
 .env
 docs
 *.md
+!agent/skills/**/SKILL.md
