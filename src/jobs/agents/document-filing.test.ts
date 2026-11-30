@@ -6,13 +6,11 @@ import { UnrecoverableError } from "bullmq";
 import { getJobType } from "../registry.js";
 import {
   DOCUMENT_FILING_PROMPT,
-  documentFilingFailureText,
   fileDocuments,
   runAsFromEnv,
   type DocumentFilingDeps,
 } from "./document-filing.js";
 import type { AgentDiagnostics, AgentRunInput, AgentRunner } from "./claude-cli.js";
-import { SLACK_TEXT_MAX } from "../slack/post-message.js";
 
 let base: string;
 let skillsDir: string;
@@ -133,6 +131,11 @@ describe("fileDocuments", () => {
     log.mockRestore();
   });
 
+  it("verlangt im Prompt JSON statt Prosa (#35)", () => {
+    for (const key of ['"filed"', '"left"', '"trashed"', '"newFolders"']) expect(DOCUMENT_FILING_PROMPT).toContain(key);
+    expect(DOCUMENT_FILING_PROMPT).not.toContain("Tabelle mit Alt, Neu und Zielordner");
+  });
+
   it("verlangt im Prompt [SILENT] nur bei leerem Posteingang und FEHLER: bei Werkzeugfehlern", () => {
     expect(DOCUMENT_FILING_PROMPT).toContain("(Posteingang ist leer)");
     expect(DOCUMENT_FILING_PROMPT).toContain("FEHLER:");
@@ -158,25 +161,31 @@ describe("fileDocuments", () => {
     expect(readdirSync(shared)).toEqual(["fremd.txt"]);
   });
 
-  it("reicht den Bericht als slack.post-message mit dem Slack-Credential ein", async () => {
-    const report = "| Alt | Neu | Zielordner |\n|---|---|---|\n| Gescannt_1.pdf | 2026-11-28 Rechnung.pdf | 05 Finanzen |";
-    const { runner } = fakeRunner(async () => report);
+  it("rendert den JSON-Bericht als Block-Kit-Nachricht mit Header als Text (#35)", async () => {
+    const json = JSON.stringify({
+      filed: [{ old: "Gescannt_1.pdf", new: "2026-11-28 Rechnung.pdf", folder: "05 Finanzen" }],
+      left: [],
+      trashed: [],
+      newFolders: [],
+    });
+    const { runner } = fakeRunner(async () => json);
     const { ctx, enqueue } = fakeCtx();
-    const result = await fileDocuments(deps(runner), payload, ctx);
-    expect(enqueue).toHaveBeenCalledWith("slack.post-message", { slackCredential: "slack-ablage", text: report });
-    expect(result).toMatchObject({ silent: false, report });
+    const result = await fileDocuments({ ...deps(runner), now: () => new Date("2026-11-30T07:03:00Z") }, payload, ctx);
+    const calls = enqueue.mock.calls as unknown as [string, { slackCredential: string; text: string; blocks: unknown[] }][];
+    expect(calls[0]![0]).toBe("slack.post-message");
+    expect(calls[0]![1].slackCredential).toBe("slack-ablage");
+    expect(calls[0]![1].text).toBe("Ablage 30.11. · 1 abgelegt");
+    expect(JSON.stringify(calls[0]![1].blocks)).toContain("2026-11-28 Rechnung.pdf");
+    expect(result).toMatchObject({ silent: false, report: { filed: [{ new: "2026-11-28 Rechnung.pdf" }] } });
   });
 
-  it("kürzt einen zu langen Bericht für Slack, im Ergebnis bleibt er vollständig", async () => {
-    const report = "x".repeat(SLACK_TEXT_MAX + 500);
-    const { runner } = fakeRunner(async () => report);
+  it("meldet einen unlesbaren Bericht knapp statt still (#35)", async () => {
+    const { runner } = fakeRunner(async () => "| Alt | Neu | Zielordner |\n| a | b | c |");
     const { ctx, enqueue } = fakeCtx();
-    const result = await fileDocuments(deps(runner), payload, ctx);
+    const result = await fileDocuments({ ...deps(runner), now: () => new Date("2026-11-30T07:03:00Z") }, payload, ctx);
     const calls = enqueue.mock.calls as unknown as [string, { text: string }][];
-    const text = calls[0]![1].text;
-    expect(text.length).toBeLessThanOrEqual(SLACK_TEXT_MAX);
-    expect(text).toContain("gekürzt");
-    expect(result).toMatchObject({ silent: false, report });
+    expect(calls[0]![1].text).toBe("Ablage 30.11. · Bericht nicht lesbar");
+    expect(result).toMatchObject({ silent: false, unreadable: true });
   });
 
   it("gibt dem Agent den festen Prompt, das Zeitlimit und das Modell mit", async () => {
@@ -260,13 +269,6 @@ describe("fileDocuments", () => {
   });
 });
 
-describe("documentFilingFailureText", () => {
-  it("meldet das Scheitern samt Grund und kürzt auf die Slack-Grenze", () => {
-    expect(documentFilingFailureText(new Error("Zeitlimit überschritten"))).toContain("Zeitlimit überschritten");
-    expect(documentFilingFailureText(new Error("y".repeat(10_000))).length).toBeLessThanOrEqual(SLACK_TEXT_MAX);
-  });
-});
-
 describe("Job-Typ agents.document-filing", () => {
   const jobType = getJobType("agents.document-filing")!;
 
@@ -284,7 +286,11 @@ describe("Job-Typ agents.document-filing", () => {
     await jobType.onFinalFailure!(payload, new Error("kaputt"), ctx as never, { id: "42", attemptsMade: 1, opts: {} });
     expect(enqueue).toHaveBeenCalledWith(
       "slack.post-message",
-      { slackCredential: "slack-ablage", text: expect.stringContaining("kaputt") },
+      {
+        slackCredential: "slack-ablage",
+        text: "Ablage fehlgeschlagen",
+        blocks: expect.arrayContaining([{ type: "section", text: { type: "mrkdwn", text: "kaputt" } }]),
+      },
       { jobId: "document-filing-failed-42" },
     );
   });
