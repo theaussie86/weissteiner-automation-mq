@@ -12,9 +12,15 @@ import { join } from "node:path";
 import { UnrecoverableError } from "bullmq";
 import { z } from "zod";
 import { registerJobType, type JobContext } from "../registry.js";
-import { SLACK_TEXT_MAX } from "../slack/post-message.js";
 import { AgentRunError, claudeCliRunner, type AgentDiagnostics, type AgentRunner } from "./claude-cli.js";
 import { prepareWorkspace, sweepOwnedBy } from "./workspace.js";
+import {
+  parseFilingReport,
+  renderFailureMessage,
+  renderFilingMessage,
+  renderUnreadableMessage,
+  type FilingReport,
+} from "./filing-report.js";
 
 export const DOCUMENT_FILING_TIMEOUT_MS = 900_000;
 const SKILL = "document-filing";
@@ -22,13 +28,16 @@ const SKILL = "document-filing";
 // Basis ist der Prompt aus dem Hermes-Skript /opt/data/scripts/document_filing_job.py. Geändert
 // (#33): [SILENT] nur noch bei leerem Posteingang, sonst immer ein Bericht; Werkzeugfehler als
 // FEHLER:. Vorher verschluckte "kein Dokument erfolgreich eingeordnet => [SILENT]" beides.
+// Seit #35 ist der Bericht JSON statt Markdown-Tabelle; filing-report.ts rendert Block Kit.
 export const DOCUMENT_FILING_PROMPT = `Führe die tägliche Dokumentenablage im Google-Drive-Posteingang vollständig autonom aus.
 
 Nutze zwingend den Skill \`document-filing\` und folge seinem gesamten Ablauf: Posteingang \`00 Posteingang\` prüfen, aktuellen Ordnerbaum laden, jedes Dokument lesen, Datum/Absender/Inhalt sorgfältig bestimmen, Duplikate prüfen, korrekt benennen und in den tiefsten passenden Zielordner verschieben. Unlesbare oder nicht sicher einzuordnende Dokumente nicht verschieben. Verwende ausschließlich das im Skill definierte \`df\`-Werkzeug, niemals \`gws\` direkt. Lies den Ordnerbaum in jedem Lauf frisch mit \`df tree\`, nie aus einer Datei eines früheren Laufs.
 
 Meldet \`df inbox\` "(Posteingang ist leer)", muss die gesamte finale Antwort exakt \`[SILENT]\` lauten, ohne weiteren Text.
 
-Liegt mindestens ein Dokument im Posteingang, gib als finale Antwort auf Deutsch immer den Ergebnisbericht aus, auch wenn du kein Dokument eingeordnet hast: Tabelle mit Alt, Neu und Zielordner (leer lassen, wenn nichts verschoben wurde); danach knapp neu angelegte Ordner, getrennte oder als Duplikat in den Papierkorb gelegte Dokumente, liegen gebliebene Dokumente samt Grund und Unsicherheiten. Nenne nur tatsächlich ausgeführte Änderungen.
+Liegt mindestens ein Dokument im Posteingang, besteht die gesamte finale Antwort aus genau einem JSON-Objekt, ohne Text davor oder danach und ohne Code-Block, auch wenn du kein Dokument eingeordnet hast:
+{"filed":[{"old":"alter Dateiname","new":"neuer Dateiname","folder":"voller Zielpfad, z.B. 05 Finanzen/Telekom","note":"nur bei Unsicherheit, wenige Worte"}],"left":[{"name":"Dateiname","reason":"Grund in wenigen Worten"}],"trashed":[{"name":"Dateiname","reason":"z.B. Duplikat oder aufgeteilt"}],"newFolders":["voller Pfad"]}
+Leere Listen als []. Gründe und Notizen höchstens fünf Wörter. Nicht eingeordnete Dokumente gehören nach "left". Nenne nur tatsächlich ausgeführte Änderungen.
 
 Scheitert ein Werkzeug so, dass du nicht arbeiten kannst (zum Beispiel meldet \`df\` einen Fehler, der Google-Login ist abgelaufen, Skill oder \`df\` sind nicht auffindbar), beginne die finale Antwort mit \`FEHLER:\` und nenne die Fehlermeldung wörtlich.
 
@@ -71,6 +80,8 @@ export interface DocumentFilingDeps {
   baseEnv: NodeJS.ProcessEnv;
   /** UID/GID des Agent-Prozesses; im agent-worker gesetzt (AGENT_RUN_UID/GID). */
   runAs?: { uid: number; gid: number } | undefined;
+  /** Uhr für das Datum im Header (Tests). */
+  now?: () => Date;
 }
 
 export interface DocumentFilingPayload {
@@ -82,7 +93,8 @@ export interface DocumentFilingPayload {
 
 export type DocumentFilingResult =
   | { silent: true; diagnostics: AgentDiagnostics }
-  | { silent: false; report: string; diagnostics: AgentDiagnostics };
+  | { silent: false; report: FilingReport; diagnostics: AgentDiagnostics }
+  | { silent: false; unreadable: true; answer: string; diagnostics: AgentDiagnostics };
 
 function logRun(outcome: string, diagnostics: AgentDiagnostics | undefined, answer?: string): void {
   console.log(
@@ -99,16 +111,6 @@ function logRun(outcome: string, diagnostics: AgentDiagnostics | undefined, answ
 function lastSteps(diagnostics: AgentDiagnostics): string {
   const steps = diagnostics.toolCalls.slice(-3).map((c) => `${c.tool} ${c.input} => ${c.result.slice(0, 120)}`);
   return steps.length ? steps.join(" | ") : "keine Tool-Aufrufe";
-}
-
-function truncateForSlack(text: string): string {
-  if (text.length <= SLACK_TEXT_MAX) return text;
-  const suffix = "\n\n(gekürzt, vollständig im Job-Archiv)";
-  return text.slice(0, SLACK_TEXT_MAX - suffix.length) + suffix;
-}
-
-export function documentFilingFailureText(error: Error): string {
-  return truncateForSlack(`Dokumentenablage fehlgeschlagen: ${error.message}`);
 }
 
 export async function fileDocuments(
@@ -184,9 +186,17 @@ export async function fileDocuments(
     logRun("silent", diagnostics, report);
     return { silent: true, diagnostics };
   }
+  const now = (deps.now ?? (() => new Date()))();
+  const parsed = parseFilingReport(report);
+  if (!parsed.ok) {
+    // Dokumente können schon verschoben sein: knapp melden statt still scheitern (#35).
+    logRun("report_unreadable", diagnostics, report);
+    await ctx.enqueue("slack.post-message", { slackCredential: payload.slackCredential, ...renderUnreadableMessage(report, now) });
+    return { silent: false, unreadable: true, answer: report, diagnostics };
+  }
   logRun("report", diagnostics, report);
-  await ctx.enqueue("slack.post-message", { slackCredential: payload.slackCredential, text: truncateForSlack(report) });
-  return { silent: false, report, diagnostics };
+  await ctx.enqueue("slack.post-message", { slackCredential: payload.slackCredential, ...renderFilingMessage(parsed.report, now) });
+  return { silent: false, report: parsed.report, diagnostics };
 }
 
 registerJobType({
@@ -217,7 +227,7 @@ registerJobType({
   onFinalFailure: async (payload, error, ctx, job) => {
     await ctx.enqueue(
       "slack.post-message",
-      { slackCredential: payload.slackCredential, text: documentFilingFailureText(error) },
+      { slackCredential: payload.slackCredential, ...renderFailureMessage(error.message, job.id) },
       ...(job.id ? [{ jobId: `document-filing-failed-${job.id}` }] : []),
     );
   },

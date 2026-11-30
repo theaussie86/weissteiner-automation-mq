@@ -25,8 +25,12 @@ export class SlackWebhookError extends Error {
   }
 }
 
+/** Ein Block-Kit-Block; Slack prüft die Form selbst, hier nur das Nötigste. */
+export type SlackBlock = Record<string, unknown>;
+
 export interface SlackPoster {
-  post(webhookUrl: string, text: string): Promise<void>;
+  /** blocks optional (#35): text ist dann der Notification-Fallback. */
+  post(webhookUrl: string, text: string, blocks?: SlackBlock[]): Promise<void>;
 }
 
 const webhookCredentialSchema = z.object({
@@ -40,6 +44,7 @@ export async function postSlackMessage(
   poster: SlackPoster,
   credentialData: Record<string, unknown>,
   text: string,
+  blocks?: SlackBlock[],
 ): Promise<{ posted: true }> {
   const cred = webhookCredentialSchema.safeParse(credentialData);
   // Bewusst ohne Zod-Details: die würden die (geheime) URL in Log und Archiv tragen.
@@ -47,7 +52,7 @@ export async function postSlackMessage(
     throw new UnrecoverableError("Invalid Slack credential: webhookUrl must be a https://hooks.slack.com/ URL");
   }
   try {
-    await poster.post(cred.data.webhookUrl, text);
+    await poster.post(cred.data.webhookUrl, text, blocks);
   } catch (err) {
     if (err instanceof SlackWebhookError) {
       if (err.status === 429 || err.status >= 500) throw err;
@@ -63,11 +68,11 @@ export async function postSlackMessage(
 // Adapter: erfüllt den SlackPoster-Seam mit dem echten Webhook-Call. Slacks Antwort-Body
 // ist ein kurzer Fehlercode (z.B. "no_service"), keine Geheimnisse.
 export const fetchSlackPoster: SlackPoster = {
-  async post(webhookUrl, text) {
+  async post(webhookUrl, text, blocks) {
     const res = await fetch(webhookUrl, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ text }),
+      body: JSON.stringify(blocks ? { text, blocks } : { text }),
       signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
@@ -82,9 +87,11 @@ registerJobType({
   payloadSchema: z.object({
     slackCredential: z.string().min(1),
     text: z.string().min(1).max(SLACK_TEXT_MAX),
+    // Optional Block Kit (#35), max. 50 Blöcke laut Slack. Bestehende Aufrufer schicken nur text.
+    blocks: z.array(z.looseObject({ type: z.string().min(1) })).min(1).max(50).optional(),
   }),
   attempts: 5,
   backoff: { type: "exponential", delay: 30_000 },
   process: async (payload, ctx) =>
-    postSlackMessage(fetchSlackPoster, await ctx.getCredential(payload.slackCredential), payload.text),
+    postSlackMessage(fetchSlackPoster, await ctx.getCredential(payload.slackCredential), payload.text, payload.blocks),
 });
