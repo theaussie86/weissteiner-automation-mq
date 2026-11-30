@@ -10,3 +10,4 @@ import "./pinfinity/reconcile-publish-jobs.js";
 import "./pinfinity/cleanup-publish-events.js";
 import "./pinfinity/refresh-pinterest-tokens.js";
 import "./slack/post-message.js";
+import "./agents/document-filing.js";
