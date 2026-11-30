@@ -6,16 +6,17 @@ import {
   AgentRunError,
   buildClaudeArgs,
   claudeCliRunner,
-  parseClaudeResult,
+  parseClaudeStream,
   type AgentRunInput,
 } from "./claude-cli.js";
 
 describe("buildClaudeArgs", () => {
   const args = buildClaudeArgs("sonnet");
 
-  it("läuft headless mit JSON-Ausgabe und dem gewünschten Modell", () => {
+  it("läuft headless mit stream-json, damit jeder Schritt für die Diagnose sichtbar ist", () => {
     expect(args).toContain("-p");
-    expect(args.join(" ")).toContain("--output-format json");
+    expect(args.join(" ")).toContain("--output-format stream-json");
+    expect(args).toContain("--verbose");
     expect(args.join(" ")).toContain("--model sonnet");
   });
 
@@ -36,30 +37,98 @@ describe("buildClaudeArgs", () => {
   });
 });
 
-describe("parseClaudeResult", () => {
-  it("liefert den Ergebnistext eines erfolgreichen Laufs", () => {
-    const out = JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "  Bericht  " });
-    expect(parseClaudeResult(out)).toBe("Bericht");
+// Baut eine stream-json-Ausgabe wie die echte CLI: init, Tool-Aufrufe mit Ergebnissen, result.
+function stream(
+  steps: { tool: string; input: unknown; result: unknown; isError?: boolean }[],
+  final: Record<string, unknown>,
+): string {
+  const lines: unknown[] = [{ type: "system", subtype: "init", skills: ["document-filing"] }];
+  steps.forEach((s, i) => {
+    lines.push({ type: "assistant", message: { content: [{ type: "tool_use", id: `t${i}`, name: s.tool, input: s.input }] } });
+    lines.push({
+      type: "user",
+      message: { content: [{ type: "tool_result", tool_use_id: `t${i}`, content: s.result, is_error: s.isError ?? false }] },
+    });
+  });
+  lines.push({ type: "result", subtype: "success", is_error: false, num_turns: steps.length + 1, duration_ms: 4200, ...final });
+  return lines.map((l) => JSON.stringify(l)).join("\n") + "\n";
+}
+
+describe("parseClaudeStream", () => {
+  it("liefert Antwort und Diagnose eines erfolgreichen Laufs", () => {
+    const out = stream([{ tool: "Bash", input: { command: "df inbox" }, result: "ID\tNAME\nabc\tScan.pdf" }], {
+      result: "  Bericht  ",
+    });
+    const { answer, diagnostics } = parseClaudeStream(out);
+    expect(answer).toBe("Bericht");
+    expect(diagnostics).toMatchObject({ numTurns: 2, durationMs: 4200, subtype: "success", isError: false });
+    expect(diagnostics.toolCalls).toEqual([
+      { tool: "Bash", input: '{"command":"df inbox"}', result: "ID\tNAME\nabc\tScan.pdf", isError: false },
+    ]);
+    expect(diagnostics.inboxEmptySeen).toBe(false);
   });
 
-  it("wirft bei is_error", () => {
-    const out = JSON.stringify({ type: "result", subtype: "success", is_error: true, result: "Credit balance too low" });
-    expect(() => parseClaudeResult(out)).toThrow(AgentRunError);
-    expect(() => parseClaudeResult(out)).toThrow(/Credit balance too low/);
+  it("erkennt einen leeren Posteingang auch tief in einer langen Tool-Ausgabe", () => {
+    const out = stream(
+      [{ tool: "Bash", input: { command: "df tree; df inbox" }, result: [{ type: "text", text: "x".repeat(5000) + "\n(Posteingang ist leer)" }] }],
+      { result: "[SILENT]" },
+    );
+    const { diagnostics } = parseClaudeStream(out);
+    expect(diagnostics.inboxEmptySeen).toBe(true);
+    expect(diagnostics.toolCalls[0]!.result.length).toBeLessThanOrEqual(400);
+  });
+
+  it("kürzt Eingaben und Ergebnisse und behält nur die letzten Schritte", () => {
+    const steps = Array.from({ length: 50 }, (_, i) => ({ tool: "Bash", input: { command: `c${i} ${"y".repeat(500)}` }, result: "z".repeat(2000) }));
+    const { diagnostics } = parseClaudeStream(stream(steps, { result: "ok" }));
+    expect(diagnostics.toolCalls.length).toBe(30);
+    expect(diagnostics.toolCalls.at(-1)!.input).toContain("c49");
+    expect(diagnostics.toolCalls[0]!.input.length).toBeLessThanOrEqual(250);
+    expect(diagnostics.toolCalls[0]!.result.length).toBeLessThanOrEqual(400);
+  });
+
+  it("schwärzt Geheimnisse in Diagnose und Antwort", () => {
+    const out = stream([{ tool: "Bash", input: { command: "env" }, result: "CLAUDE_CODE_OAUTH_TOKEN=sk-geheim" }], {
+      result: "Token sk-geheim",
+    });
+    const { answer, diagnostics } = parseClaudeStream(out, ["sk-geheim"]);
+    expect(JSON.stringify(diagnostics)).not.toContain("sk-geheim");
+    expect(answer).not.toContain("sk-geheim");
+    expect(answer).toContain("***");
+  });
+
+  it("markiert Tool-Fehler", () => {
+    const out = stream([{ tool: "Bash", input: { command: "df inbox" }, result: "df: Drive-Abfrage fehlgeschlagen", isError: true }], {
+      result: "FEHLER: df",
+    });
+    expect(parseClaudeStream(out).diagnostics.toolCalls[0]!.isError).toBe(true);
+  });
+
+  it("wirft bei is_error, mit Diagnose am Fehler", () => {
+    const out = stream([], { is_error: true, result: "Credit balance too low" });
+    const err = (() => {
+      try {
+        parseClaudeStream(out);
+      } catch (e) {
+        return e;
+      }
+    })();
+    expect(err).toBeInstanceOf(AgentRunError);
+    expect((err as AgentRunError).message).toMatch(/Credit balance too low/);
+    expect((err as AgentRunError).diagnostics?.numTurns).toBe(1);
   });
 
   it("wirft, wenn der Lauf am Turn-Limit oder sonstwie abbricht", () => {
-    const out = JSON.stringify({ type: "result", subtype: "error_max_turns", is_error: true });
-    expect(() => parseClaudeResult(out)).toThrow(/error_max_turns/);
+    const out = stream([], { subtype: "error_max_turns", is_error: true });
+    expect(() => parseClaudeStream(out)).toThrow(/error_max_turns/);
   });
 
   it("wirft bei leerem Ergebnis", () => {
-    const out = JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "  " });
-    expect(() => parseClaudeResult(out)).toThrow(/keine Abschlussantwort/);
+    expect(() => parseClaudeStream(stream([], { result: "  " }))).toThrow(/keine Abschlussantwort/);
   });
 
-  it("wirft bei Ausgabe, die kein JSON ist", () => {
-    expect(() => parseClaudeResult("Invalid API key")).toThrow(AgentRunError);
+  it("wirft, wenn keine result-Zeile kommt", () => {
+    expect(() => parseClaudeStream("Invalid API key")).toThrow(AgentRunError);
   });
 });
 
@@ -89,18 +158,18 @@ describe("claudeCliRunner (gegen ein Fake-Binary)", () => {
   it("schickt den Prompt über stdin und liefert das result-Feld", async () => {
     const bin = fakeBinary(
       "ok",
-      `read -r line; printf '{"type":"result","subtype":"success","is_error":false,"result":"%s|%s"}' "$line" "$MARKER"`,
+      `read -r line; printf '{"type":"system","subtype":"init"}\\n{"type":"result","subtype":"success","is_error":false,"result":"%s|%s"}\\n' "$line" "$MARKER"`,
     );
-    await expect(claudeCliRunner(bin).run(input())).resolves.toBe("Hallo Agent|nur-das");
+    await expect(claudeCliRunner(bin).run(input())).resolves.toMatchObject({ answer: "Hallo Agent|nur-das" });
   });
 
   it("gibt dem Prozess nur die übergebene Umgebung", async () => {
     process.env.MQ_TEST_GEHEIM = "leak";
     const bin = fakeBinary(
       "env",
-      `printf '{"type":"result","subtype":"success","is_error":false,"result":"[%s]"}' "$MQ_TEST_GEHEIM"`,
+      `printf '{"type":"result","subtype":"success","is_error":false,"result":"[%s]"}\\n' "$MQ_TEST_GEHEIM"`,
     );
-    await expect(claudeCliRunner(bin).run(input())).resolves.toBe("[]");
+    await expect(claudeCliRunner(bin).run(input())).resolves.toMatchObject({ answer: "[]" });
     delete process.env.MQ_TEST_GEHEIM;
   });
 
@@ -110,13 +179,23 @@ describe("claudeCliRunner (gegen ein Fake-Binary)", () => {
   });
 
   it("meldet is_error aus dem JSON auch bei Exit-Code 1", async () => {
-    const bin = fakeBinary("iserror", `printf '{"type":"result","subtype":"success","is_error":true,"result":"Limit erreicht"}'; exit 1`);
+    const bin = fakeBinary("iserror", `printf '{"type":"result","subtype":"success","is_error":true,"result":"Limit erreicht"}\\n'; exit 1`);
     await expect(claudeCliRunner(bin).run(input())).rejects.toThrow(/Limit erreicht/);
   });
 
   it("bricht beim Zeitlimit hart ab", async () => {
     const bin = fakeBinary("slow", `sleep 10`);
     await expect(claudeCliRunner(bin).run(input({ timeoutMs: 200 }))).rejects.toThrow(/Zeitlimit/);
+  });
+
+  it("schwärzt den Token aus der Umgebung in der Antwort", async () => {
+    const bin = fakeBinary(
+      "leak",
+      `printf '{"type":"result","subtype":"success","is_error":false,"result":"%s"}\\n' "$CLAUDE_CODE_OAUTH_TOKEN"`,
+    );
+    const env = { PATH: "/usr/bin:/bin", CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-geheim" };
+    const { answer } = await claudeCliRunner(bin).run(input({ env }));
+    expect(answer).not.toContain("geheim");
   });
 
   it("meldet ein fehlendes Binary", async () => {

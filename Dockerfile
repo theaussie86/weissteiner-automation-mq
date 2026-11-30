@@ -34,7 +34,8 @@ RUN python3 -m venv /opt/df-venv \
  && /opt/df-venv/bin/pip install --no-cache-dir "pymupdf==${PYMUPDF_VERSION}"
 RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" && npm cache clean --force
 # Der Agent läuft unter eigener UID, damit er die Umgebung des Workers nicht lesen kann.
-RUN useradd --system --uid 10001 --user-group --no-create-home --shell /usr/sbin/nologin agent
+RUN groupadd --system --gid 10001 agent \
+ && useradd --system --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin agent
 WORKDIR /app
 ENV NODE_ENV=production \
     DF_PYTHON=/opt/df-venv/bin/python \
