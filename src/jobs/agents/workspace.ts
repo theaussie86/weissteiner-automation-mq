@@ -2,7 +2,7 @@
 // Skill als Symlink aufs read-only Original im Image, eigener Arbeitsordner und TMPDIR.
 // cleanup entfernt alles, damit keine Credentials zwischen Läufen auf der Platte liegen.
 
-import { access, chmod, chown, lchown, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { access, chmod, chown, lchown, lstat, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 const FILE_NAME = /^[A-Za-z0-9._-]+$/;
@@ -71,5 +71,24 @@ export async function prepareWorkspace(opts: WorkspaceOptions): Promise<Workspac
   } catch (err) {
     await cleanup();
     throw err;
+  }
+}
+
+// Entfernt alle Einträge direkt unter dir, die uid gehören: was der Agent außerhalb seines
+// HOME (typisch /tmp) hinterlassen hat. Fehler einzelner Einträge brechen nichts.
+export async function sweepOwnedBy(dir: string, uid: number): Promise<void> {
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const path = join(dir, name);
+    try {
+      if ((await lstat(path)).uid === uid) await rm(path, { recursive: true, force: true });
+    } catch {
+      // Schon weg oder nicht zugreifbar.
+    }
   }
 }

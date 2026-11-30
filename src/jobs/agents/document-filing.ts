@@ -13,20 +13,24 @@ import { UnrecoverableError } from "bullmq";
 import { z } from "zod";
 import { registerJobType, type JobContext } from "../registry.js";
 import { SLACK_TEXT_MAX } from "../slack/post-message.js";
-import { claudeCliRunner, type AgentRunner } from "./claude-cli.js";
-import { prepareWorkspace } from "./workspace.js";
+import { AgentRunError, claudeCliRunner, type AgentDiagnostics, type AgentRunner } from "./claude-cli.js";
+import { prepareWorkspace, sweepOwnedBy } from "./workspace.js";
 
 export const DOCUMENT_FILING_TIMEOUT_MS = 900_000;
 const SKILL = "document-filing";
 
-// Wortgleich aus dem Hermes-Skript /opt/data/scripts/document_filing_job.py übernommen.
+// Basis ist der Prompt aus dem Hermes-Skript /opt/data/scripts/document_filing_job.py. Geändert
+// (#33): [SILENT] nur noch bei leerem Posteingang, sonst immer ein Bericht; Werkzeugfehler als
+// FEHLER:. Vorher verschluckte "kein Dokument erfolgreich eingeordnet => [SILENT]" beides.
 export const DOCUMENT_FILING_PROMPT = `Führe die tägliche Dokumentenablage im Google-Drive-Posteingang vollständig autonom aus.
 
-Nutze zwingend den Skill \`document-filing\` und folge seinem gesamten Ablauf: Posteingang \`00 Posteingang\` prüfen, aktuellen Ordnerbaum laden, jedes Dokument lesen, Datum/Absender/Inhalt sorgfältig bestimmen, Duplikate prüfen, korrekt benennen und in den tiefsten passenden Zielordner verschieben. Unlesbare oder nicht sicher einzuordnende Dokumente nicht verschieben. Verwende ausschließlich das im Skill definierte \`df\`-Werkzeug, niemals \`gws\` direkt.
+Nutze zwingend den Skill \`document-filing\` und folge seinem gesamten Ablauf: Posteingang \`00 Posteingang\` prüfen, aktuellen Ordnerbaum laden, jedes Dokument lesen, Datum/Absender/Inhalt sorgfältig bestimmen, Duplikate prüfen, korrekt benennen und in den tiefsten passenden Zielordner verschieben. Unlesbare oder nicht sicher einzuordnende Dokumente nicht verschieben. Verwende ausschließlich das im Skill definierte \`df\`-Werkzeug, niemals \`gws\` direkt. Lies den Ordnerbaum in jedem Lauf frisch mit \`df tree\`, nie aus einer Datei eines früheren Laufs.
 
-Wenn mindestens ein Dokument erfolgreich eingeordnet wurde, gib als finale Antwort auf Deutsch den Ergebnisbericht aus: Tabelle mit Alt, Neu und Zielordner; danach knapp neu angelegte Ordner, getrennte oder als Duplikat in den Papierkorb gelegte Dokumente, liegen gebliebene Dokumente samt Grund und Unsicherheiten. Nenne nur tatsächlich ausgeführte Änderungen.
+Meldet \`df inbox\` "(Posteingang ist leer)", muss die gesamte finale Antwort exakt \`[SILENT]\` lauten, ohne weiteren Text.
 
-Wenn kein Dokument im Posteingang liegt oder kein Dokument erfolgreich eingeordnet wurde, muss die gesamte finale Antwort exakt \`[SILENT]\` lauten, ohne weiteren Text.
+Liegt mindestens ein Dokument im Posteingang, gib als finale Antwort auf Deutsch immer den Ergebnisbericht aus, auch wenn du kein Dokument eingeordnet hast: Tabelle mit Alt, Neu und Zielordner (leer lassen, wenn nichts verschoben wurde); danach knapp neu angelegte Ordner, getrennte oder als Duplikat in den Papierkorb gelegte Dokumente, liegen gebliebene Dokumente samt Grund und Unsicherheiten. Nenne nur tatsächlich ausgeführte Änderungen.
+
+Scheitert ein Werkzeug so, dass du nicht arbeiten kannst (zum Beispiel meldet \`df\` einen Fehler, der Google-Login ist abgelaufen, Skill oder \`df\` sind nicht auffindbar), beginne die finale Antwort mit \`FEHLER:\` und nenne die Fehlermeldung wörtlich.
 
 Arbeite ohne Rückfragen. Erfinde keine Zuordnungen und behaupte keinen Erfolg ohne erfolgreiche Ausführung.`;
 
@@ -62,6 +66,8 @@ export interface DocumentFilingDeps {
   runner: AgentRunner;
   skillsDir: string;
   workspaceParent: string;
+  /** Geteiltes /tmp, aus dem nach dem Lauf alles der Agent-UID verschwindet (nur mit runAs). */
+  sweepDir: string;
   baseEnv: NodeJS.ProcessEnv;
   /** UID/GID des Agent-Prozesses; im agent-worker gesetzt (AGENT_RUN_UID/GID). */
   runAs?: { uid: number; gid: number } | undefined;
@@ -74,7 +80,26 @@ export interface DocumentFilingPayload {
   model: string;
 }
 
-export type DocumentFilingResult = { silent: true } | { silent: false; report: string };
+export type DocumentFilingResult =
+  | { silent: true; diagnostics: AgentDiagnostics }
+  | { silent: false; report: string; diagnostics: AgentDiagnostics };
+
+function logRun(outcome: string, diagnostics: AgentDiagnostics | undefined, answer?: string): void {
+  console.log(
+    JSON.stringify({
+      event: "agent.run",
+      type: "agents.document-filing",
+      outcome,
+      ...(answer !== undefined ? { answer: answer.slice(0, 300) } : {}),
+      diagnostics,
+    }),
+  );
+}
+
+function lastSteps(diagnostics: AgentDiagnostics): string {
+  const steps = diagnostics.toolCalls.slice(-3).map((c) => `${c.tool} ${c.input} => ${c.result.slice(0, 120)}`);
+  return steps.length ? steps.join(" | ") : "keine Tool-Aufrufe";
+}
 
 function truncateForSlack(text: string): string {
   if (text.length <= SLACK_TEXT_MAX) return text;
@@ -109,6 +134,7 @@ export async function fileDocuments(
     owner: deps.runAs,
   });
   let answer: string;
+  let diagnostics: AgentDiagnostics;
   try {
     const env: Record<string, string> = {};
     for (const key of PASSTHROUGH_ENV) {
@@ -123,22 +149,44 @@ export async function fileDocuments(
       DISABLE_AUTOUPDATER: "1",
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
     });
-    answer = await deps.runner.run({
+    ({ answer, diagnostics } = await deps.runner.run({
       prompt: DOCUMENT_FILING_PROMPT + locationHint(ws.skillDir),
       cwd: ws.cwd,
       env,
       timeoutMs: DOCUMENT_FILING_TIMEOUT_MS,
       model: payload.model,
       runAs: deps.runAs,
-    });
+    }));
+  } catch (err) {
+    logRun("agent_error", err instanceof AgentRunError ? err.diagnostics : undefined);
+    throw err;
   } finally {
     await ws.cleanup();
+    // Der Agent schreibt gern direkt nach /tmp (z.B. tree.txt). Ein späterer Lauf läse sonst
+    // einen veralteten Baum (#33).
+    if (deps.runAs) await sweepOwnedBy(deps.sweepDir, deps.runAs.uid);
   }
 
   const report = answer.trim();
-  if (SILENT_ANSWERS.has(report)) return { silent: true };
+  if (report.startsWith("FEHLER:")) {
+    logRun("agent_reported_error", diagnostics, report);
+    throw new Error(`Agent meldet: ${report.slice(0, 1500)}`);
+  }
+  if (SILENT_ANSWERS.has(report)) {
+    // [SILENT] gilt nur, wenn df inbox im Lauf wirklich einen leeren Posteingang gemeldet hat.
+    // Sonst hat der Agent einen Fehler oder ein Problem verschluckt (#33).
+    if (!diagnostics.inboxEmptySeen) {
+      logRun("silent_without_empty_inbox", diagnostics, report);
+      throw new Error(
+        `Agent antwortete [SILENT], aber kein df inbox meldete einen leeren Posteingang. Letzte Schritte: ${lastSteps(diagnostics)}`,
+      );
+    }
+    logRun("silent", diagnostics, report);
+    return { silent: true, diagnostics };
+  }
+  logRun("report", diagnostics, report);
   await ctx.enqueue("slack.post-message", { slackCredential: payload.slackCredential, text: truncateForSlack(report) });
-  return { silent: false, report };
+  return { silent: false, report, diagnostics };
 }
 
 registerJobType({
@@ -159,6 +207,7 @@ registerJobType({
         runner: claudeCliRunner(),
         skillsDir: process.env.AGENT_SKILLS_DIR ?? "/opt/agent/skills",
         workspaceParent: tmpdir(),
+        sweepDir: tmpdir(),
         baseEnv: process.env,
         runAs: runAsFromEnv(process.env),
       },

@@ -11,7 +11,7 @@ import {
   runAsFromEnv,
   type DocumentFilingDeps,
 } from "./document-filing.js";
-import type { AgentRunInput, AgentRunner } from "./claude-cli.js";
+import type { AgentDiagnostics, AgentRunInput, AgentRunner } from "./claude-cli.js";
 import { SLACK_TEXT_MAX } from "../slack/post-message.js";
 
 let base: string;
@@ -21,6 +21,7 @@ beforeEach(() => {
   base = mkdtempSync(join(tmpdir(), "df-test-"));
   skillsDir = join(base, "skills");
   mkdirSync(join(skillsDir, "document-filing", "scripts"), { recursive: true });
+  mkdirSync(join(base, "shared-tmp"));
   writeFileSync(join(skillsDir, "document-filing", "SKILL.md"), "# Skill");
 });
 
@@ -48,8 +49,16 @@ function fakeCtx(creds = CREDENTIALS) {
   return { ctx: { getCredential, enqueue }, getCredential, enqueue };
 }
 
-function fakeRunner(behaviour: (input: AgentRunInput) => Promise<string>) {
-  const run = vi.fn(behaviour);
+function diag(overrides: Partial<AgentDiagnostics> = {}): AgentDiagnostics {
+  return { numTurns: 3, durationMs: 9000, subtype: "success", isError: false, inboxEmptySeen: false, toolCalls: [], ...overrides };
+}
+
+// Antwort "[SILENT]" kommt im Normalfall mit einem gesehenen leeren Posteingang.
+function fakeRunner(behaviour: (input: AgentRunInput) => Promise<string>, diagnostics?: (answer: string) => AgentDiagnostics) {
+  const run = vi.fn(async (input: AgentRunInput) => {
+    const answer = await behaviour(input);
+    return { answer, diagnostics: diagnostics ? diagnostics(answer) : diag({ inboxEmptySeen: answer.includes("SILENT") || answer.includes("NO") }) };
+  });
   const runner: AgentRunner = { run };
   return { runner, run };
 }
@@ -59,6 +68,7 @@ function deps(runner: AgentRunner): DocumentFilingDeps {
     runner,
     skillsDir,
     workspaceParent: base,
+    sweepDir: join(base, "shared-tmp"),
     baseEnv: {
       PATH: "/usr/local/bin:/usr/bin:/bin",
       DF_PYTHON: "/opt/df-venv/bin/python",
@@ -77,22 +87,75 @@ const payload = {
 };
 
 function workspaces(): string[] {
-  return readdirSync(base).filter((n) => n !== "skills");
+  return readdirSync(base).filter((n) => n !== "skills" && n !== "shared-tmp");
 }
 
 describe("fileDocuments", () => {
-  it("sendet bei [SILENT] nichts nach Slack", async () => {
+  it("sendet bei [SILENT] und leerem Posteingang nichts nach Slack", async () => {
     const { runner } = fakeRunner(async () => "[SILENT]");
     const { ctx, enqueue } = fakeCtx();
-    await expect(fileDocuments(deps(runner), payload, ctx)).resolves.toEqual({ silent: true });
+    await expect(fileDocuments(deps(runner), payload, ctx)).resolves.toMatchObject({ silent: true });
     expect(enqueue).not.toHaveBeenCalled();
   });
 
   it.each(["SILENT", "NO_REPLY", "NO REPLY"])("behandelt %s wie [SILENT]", async (answer) => {
     const { runner } = fakeRunner(async () => answer);
     const { ctx, enqueue } = fakeCtx();
-    await expect(fileDocuments(deps(runner), payload, ctx)).resolves.toEqual({ silent: true });
+    await expect(fileDocuments(deps(runner), payload, ctx)).resolves.toMatchObject({ silent: true });
     expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it("scheitert bei [SILENT], wenn im Lauf kein leerer Posteingang gemeldet wurde (#33)", async () => {
+    const toolCalls = [{ tool: "Bash", input: '{"command":"df inbox"}', result: "ID\tNAME\nabc\tTest.pdf", isError: false }];
+    const { runner } = fakeRunner(async () => "[SILENT]", () => diag({ inboxEmptySeen: false, toolCalls }));
+    const { ctx, enqueue } = fakeCtx();
+    const err = await fileDocuments(deps(runner), payload, ctx).catch((e) => e);
+    expect((err as Error).message).toMatch(/\[SILENT\]/);
+    expect((err as Error).message).toContain("df inbox");
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it("scheitert mit der Meldung des Agents, wenn er FEHLER: antwortet", async () => {
+    const { runner } = fakeRunner(async () => "FEHLER: df: Google-Login abgelaufen");
+    const { ctx, enqueue } = fakeCtx();
+    await expect(fileDocuments(deps(runner), payload, ctx)).rejects.toThrow(/Google-Login abgelaufen/);
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it("legt die Diagnose ins Job-Ergebnis und ins Log", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const { runner } = fakeRunner(async () => "[SILENT]");
+    const result = await fileDocuments(deps(runner), payload, fakeCtx().ctx);
+    expect(result).toMatchObject({ silent: true, diagnostics: { numTurns: 3, inboxEmptySeen: true } });
+    const logged = log.mock.calls.map((c) => String(c[0])).find((l) => l.includes('"agent.run"'));
+    expect(logged).toBeDefined();
+    expect(logged).not.toContain("sk-ant-oat01-geheim");
+    log.mockRestore();
+  });
+
+  it("verlangt im Prompt [SILENT] nur bei leerem Posteingang und FEHLER: bei Werkzeugfehlern", () => {
+    expect(DOCUMENT_FILING_PROMPT).toContain("(Posteingang ist leer)");
+    expect(DOCUMENT_FILING_PROMPT).toContain("FEHLER:");
+    expect(DOCUMENT_FILING_PROMPT).not.toContain("oder kein Dokument erfolgreich eingeordnet wurde");
+  });
+
+  it("räumt nach dem Lauf Dateien der Agent-UID aus dem geteilten /tmp", async () => {
+    const runAs = { uid: process.getuid!(), gid: process.getgid!() };
+    const shared = join(base, "shared-tmp");
+    const { runner } = fakeRunner(async () => {
+      writeFileSync(join(shared, "tree.txt"), "alter Baum");
+      return "[SILENT]";
+    });
+    await fileDocuments({ ...deps(runner), runAs }, payload, fakeCtx().ctx);
+    expect(readdirSync(shared)).toEqual([]);
+  });
+
+  it("räumt ohne fremde UID nichts aus dem geteilten /tmp", async () => {
+    const shared = join(base, "shared-tmp");
+    writeFileSync(join(shared, "fremd.txt"), "x");
+    const { runner } = fakeRunner(async () => "[SILENT]");
+    await fileDocuments(deps(runner), payload, fakeCtx().ctx);
+    expect(readdirSync(shared)).toEqual(["fremd.txt"]);
   });
 
   it("reicht den Bericht als slack.post-message mit dem Slack-Credential ein", async () => {
@@ -101,7 +164,7 @@ describe("fileDocuments", () => {
     const { ctx, enqueue } = fakeCtx();
     const result = await fileDocuments(deps(runner), payload, ctx);
     expect(enqueue).toHaveBeenCalledWith("slack.post-message", { slackCredential: "slack-ablage", text: report });
-    expect(result).toEqual({ silent: false, report });
+    expect(result).toMatchObject({ silent: false, report });
   });
 
   it("kürzt einen zu langen Bericht für Slack, im Ergebnis bleibt er vollständig", async () => {
@@ -113,7 +176,7 @@ describe("fileDocuments", () => {
     const text = calls[0]![1].text;
     expect(text.length).toBeLessThanOrEqual(SLACK_TEXT_MAX);
     expect(text).toContain("gekürzt");
-    expect(result).toEqual({ silent: false, report });
+    expect(result).toMatchObject({ silent: false, report });
   });
 
   it("gibt dem Agent den festen Prompt, das Zeitlimit und das Modell mit", async () => {
