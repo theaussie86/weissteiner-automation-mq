@@ -8,6 +8,7 @@ services:
       - NODE_ENV=production
       - PORT=3000
       - REDIS_URL=${REDIS_URL}
+      - FACTORY_REDIS_URL=redis://:${FACTORY_REDIS_PASSWORD:?}@factory-redis:6379/0
       - DATABASE_URL=${DATABASE_URL}
       - ADMIN_KEY=${ADMIN_KEY}
       - URL_SIGNING_SECRET=${URL_SIGNING_SECRET}
@@ -29,6 +30,7 @@ services:
     environment:
       - NODE_ENV=production
       - REDIS_URL=${REDIS_URL}
+      - FACTORY_REDIS_URL=redis://:${FACTORY_REDIS_PASSWORD:?}@factory-redis:6379/0
       - DATABASE_URL=${DATABASE_URL}
       - WORKER_QUEUES=${WORKER_QUEUES:-media,integrations}
       - URL_SIGNING_SECRET=${URL_SIGNING_SECRET}
@@ -75,11 +77,24 @@ services:
       - NODE_ENV=production
       - PORT=3000
       - REDIS_URL=${REDIS_URL}
+      - FACTORY_REDIS_URL=redis://:${FACTORY_REDIS_PASSWORD:?}@factory-redis:6379/0
       - DATABASE_URL=${DATABASE_URL}
     # Nur loopback auf dem Host — Zugriff ausschließlich via SSH-Tunnel,
     # z.B.: ssh -L 5100:localhost:5100 cwe-hostinger
     ports:
       - "127.0.0.1:5100:3000"
 
+  # Queue factory (ADR-0013). Nur loopback, tailscale serve reicht den Port an minibee weiter.
+  factory-redis:
+    image: redis:7.2
+    command: ["redis-server", "--requirepass", "${FACTORY_REDIS_PASSWORD:?}", "--appendonly", "yes"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6380:6379"
+    volumes:
+      - factory-redis:/data
+    mem_limit: 128m
+
 volumes:
   mq-files:
+  factory-redis:

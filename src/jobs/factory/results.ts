@@ -1,0 +1,56 @@
+import type pg from "pg";
+import { archiveFinished } from "../../archive.js";
+import { FACTORY_QUEUE } from "../../queues.js";
+
+// Der Worker auf minibee hat keinen Zugang zu Postgres. mq holt die Ergebnisse darum selbst
+// aus dem Redis der Factory. Abfrage statt Events, damit während eines Deploys nichts verloren geht.
+
+export interface FinishedJob {
+  id?: string | undefined;
+  name: string;
+  data?: { tenant?: string | null; callbackUrl?: string | null };
+  returnvalue: unknown;
+  failedReason?: string | undefined;
+  getState(): Promise<string>;
+}
+
+export type Outcome = { status: "completed"; result: unknown } | { status: "failed"; error: string };
+
+export interface CollectDeps {
+  /** Ids der Jobs, die im Archiv noch auf queued stehen. */
+  openJobIds(): Promise<string[]>;
+  getJob(id: string): Promise<FinishedJob | undefined | null>;
+  archive(id: string, outcome: Outcome): Promise<void>;
+  notify(job: FinishedJob, outcome: Outcome): void;
+}
+
+export async function collectResults({ openJobIds, getJob, archive, notify }: CollectDeps): Promise<void> {
+  for (const id of await openJobIds()) {
+    const job = await getJob(id);
+    if (!job) {
+      await archive(id, { status: "failed", error: "Job fehlt in Redis" });
+      continue;
+    }
+    const state = await job.getState();
+    if (state !== "completed" && state !== "failed") continue;
+    const outcome: Outcome =
+      state === "completed"
+        ? { status: "completed", result: job.returnvalue }
+        : { status: "failed", error: job.failedReason ?? "unbekannter Fehler" };
+    await archive(id, outcome);
+    notify(job, outcome);
+  }
+}
+
+export function pgArchive(db: pg.Pool): Pick<CollectDeps, "openJobIds" | "archive"> {
+  return {
+    async openJobIds() {
+      const { rows } = await db.query<{ job_id: string }>(
+        "select job_id from job_archive where queue = $1 and status = 'queued' order by created_at",
+        [FACTORY_QUEUE],
+      );
+      return rows.map((r) => r.job_id);
+    },
+    archive: (id, outcome) => archiveFinished(db, FACTORY_QUEUE, id, outcome),
+  };
+}
