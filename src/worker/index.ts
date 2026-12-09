@@ -2,6 +2,8 @@ import { DelayedError, Queue, Worker, type Job } from "bullmq";
 import pg from "pg";
 import { loadConfig } from "../config.js";
 import { createRedis } from "../redis.js";
+import { createQueues, FACTORY_QUEUE } from "../queues.js";
+import { collectResults, pgArchive } from "../jobs/factory/results.js";
 import { getJobType } from "../jobs/registry.js";
 import { CLEANUP_JOB_NAME } from "../jobs/cleanup.js";
 import { archiveFinished, archiveQueued } from "../archive.js";
@@ -39,15 +41,7 @@ const getCredentialForJob = (name: string): Promise<Record<string, unknown>> => 
 
 // Persistente Queues für ctx.enqueue (Ticket #9): Folge-Jobs dürfen auch in Queues
 // landen, die dieser Worker nicht konsumiert — dafür reicht der Redis-Zugriff.
-const enqueueQueues = new Map<string, Queue>();
-function enqueueQueue(name: string): Queue {
-  let queue = enqueueQueues.get(name);
-  if (!queue) {
-    queue = new Queue(name, { connection });
-    enqueueQueues.set(name, queue);
-  }
-  return queue;
-}
+const enqueueQueues = createQueues(connection, config);
 
 // Pro Job ein Kontext: ctx.enqueue erbt Consumer (sonst "system") und Tenant des
 // Ursprungsjobs. job.data fehlt bei Scheduler-Jobs — dann greift der Fallback.
@@ -61,7 +55,7 @@ function jobContext(
     db,
     getCredential: getCredentialForJob,
     enqueue: createContextEnqueue({
-      getQueue: (name) => enqueueQueue(name),
+      getQueue: (name) => enqueueQueues.get(name),
       archive: (entry) => archiveQueued(db, entry),
       origin: { consumer: data?.consumer ?? "system", tenant: data?.tenant ?? null },
     }),
@@ -187,11 +181,30 @@ for (const worker of workers) {
   });
 }
 
+// Ergebnisse der Factory-Läufe auf minibee (ADR-0013), nur im Service mit FACTORY_REDIS_URL.
+let collecting: Promise<void> | undefined;
+const collectTimer =
+  config.FACTORY_REDIS_URL &&
+  setInterval(() => {
+    collecting ??= collectResults({
+      ...pgArchive(db),
+      getJob: (id) => enqueueQueues.get(FACTORY_QUEUE).getJob(id),
+      notify: (job, outcome) =>
+        notifyCallback(FACTORY_QUEUE, { name: job.name, ...(job.id && { id: job.id }), ...(job.data && { data: job.data }) }, outcome),
+    })
+      .catch((err: Error) => console.error(JSON.stringify({ event: "factory.collect.error", error: err.message })))
+      .finally(() => {
+        collecting = undefined;
+      });
+  }, 15_000);
+
 console.log(JSON.stringify({ event: "worker.started", queues: config.WORKER_QUEUES }));
 
 async function shutdown() {
   await Promise.all(workers.map((w) => w.close()));
-  await Promise.all([...enqueueQueues.values()].map((q) => q.close()));
+  if (collectTimer) clearInterval(collectTimer);
+  await collecting;
+  await enqueueQueues.close();
   await connection.quit();
   process.exit(0);
 }

@@ -1,12 +1,13 @@
 import Fastify from "fastify";
 import type { FastifyReply, FastifyRequest } from "fastify";
-import { Queue } from "bullmq";
+import type { Queue } from "bullmq";
 import pg from "pg";
 import { runner as runMigrations } from "node-pg-migrate";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { loadConfig } from "../config.js";
 import { createRedis } from "../redis.js";
+import { createQueues } from "../queues.js";
 import { getJobType } from "../jobs/registry.js";
 import { generateApiKey, hashApiKey, hasQueueScope, safeEqual, type Consumer } from "../auth.js";
 import { archiveCancelled, archiveQueued } from "../archive.js";
@@ -42,7 +43,7 @@ import "../jobs/all.js";
 const config = loadConfig();
 const redis = createRedis(config.REDIS_URL);
 const db = new pg.Pool({ connectionString: config.DATABASE_URL });
-const queues = new Map<string, Queue>();
+const queues = createQueues(redis, config);
 
 const migrationsDir = join(dirname(fileURLToPath(import.meta.url)), "../../migrations");
 await runMigrations({
@@ -54,12 +55,7 @@ await runMigrations({
 });
 
 function getQueue(name: string): Queue {
-  let queue = queues.get(name);
-  if (!queue) {
-    queue = new Queue(name, { connection: redis });
-    queues.set(name, queue);
-  }
-  return queue;
+  return queues.get(name);
 }
 
 // Boot-Sync (ADR-0008): aktive Schedules idempotent in BullMQ upserten - gleiches

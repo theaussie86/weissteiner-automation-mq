@@ -18,7 +18,7 @@ _Avoid_: Job-Klasse, Endpoint
 Das Verzeichnis aller Job-Typen; einzige Quelle für API-Validierung, Worker-Dispatch und Doku.
 
 **Queue**:
-Ein nach Job-Art geschnittener BullMQ-Kanal (`media`, `integrations`, `agents`, später `flows`). Mandant/Quelle ist Job-Attribut, nie eigene Queue.
+Ein nach Job-Art geschnittener BullMQ-Kanal (`media`, `integrations`, `agents`, `factory`, später `flows`). Mandant/Quelle ist Job-Attribut, nie eigene Queue.
 
 **Worker**:
 Ein Container, der Jobs aus per Env-Var zugewiesenen Queues konsumiert. Queue-agnostischer Code; Spezialisierung ist Betriebsentscheidung.
@@ -30,6 +30,10 @@ _Avoid_: Agent-Task, Bot-Job
 **Agent-Worker**:
 Der Worker-Container für die Queue `agents`: gleicher Code wie der **Worker**, eigenes Image-Target mit Agent-Werkzeugen. Der Container ist die Sandbox des Agents.
 _Avoid_: Runner (reserviert für einen späteren externen Ausführungsort, z.B. Daytona)
+
+**Factory-Lauf**:
+Ein Job der Queue `factory`: Ein Coding-Agent aus dem Repo `factory` bearbeitet Linear-Tickets in einer Sandbox auf minibee (ADR-0013). mq nimmt den Job an und archiviert das Ergebnis, führt ihn aber nicht aus.
+_Avoid_: Agent-Job (läuft auf dem Agent-Worker in mq)
 
 **Flow**:
 Ein mehrstufiger Ablauf aus verketteten Jobs (BullMQ Parent-Child). Ablöse-Ziel für n8n-Workflows.

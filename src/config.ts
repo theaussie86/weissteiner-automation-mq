@@ -5,6 +5,8 @@ const envSchema = z.object({
   PORT: z.coerce.number().int().positive().default(3000),
   REDIS_URL: z.string().min(1),
   DATABASE_URL: z.string().min(1),
+  // Eigenes Redis der Queue factory (ADR-0013); ohne Wert ist die Queue deaktiviert.
+  FACTORY_REDIS_URL: z.preprocess((v) => (v === "" ? undefined : v), z.string().min(1).optional()),
   WORKER_QUEUES: z
     .string()
     .default("media,integrations")
