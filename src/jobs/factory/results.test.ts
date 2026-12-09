@@ -19,11 +19,13 @@ describe("collectResults", () => {
     ];
     const archived: Record<string, Outcome> = {};
     const notified: (string | undefined)[] = [];
+    const alerts: string[] = [];
     await collectResults({
       openJobIds: async () => ["1", "2", "3", "4", "5"],
       getJob: async (id) => jobs.find((j) => j.id === id),
       archive: async (id, outcome) => void (archived[id] = outcome),
       notify: (j) => void notified.push(j.id),
+      alert: async (text) => alerts.push(text),
     });
     expect(archived).toEqual({
       "1": { status: "completed", result: { ok: true } },
@@ -31,5 +33,6 @@ describe("collectResults", () => {
       "5": { status: "failed", error: "Job fehlt in Redis" },
     });
     expect(notified).toEqual(["1", "2"]);
+    expect(alerts).toEqual(["Factory: factory.explore (Job 2) fehlgeschlagen: kaputt", "Factory-Job 5 fehlt in Redis"]);
   });
 });
