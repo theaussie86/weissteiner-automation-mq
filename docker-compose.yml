@@ -15,6 +15,7 @@ services:
       - PUBLIC_BASE_URL=${PUBLIC_BASE_URL}
       - FILES_DIR=/data/files
       - CREDENTIAL_MASTER_KEY=${CREDENTIAL_MASTER_KEY}
+      - LINEAR_WEBHOOK_SECRET=${LINEAR_WEBHOOK_SECRET}
     volumes:
       - mq-files:/data/files
     healthcheck:

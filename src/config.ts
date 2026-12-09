@@ -18,6 +18,8 @@ const envSchema = z.object({
   // App-Secrets für Temp-URLs: Signatur-Key (API + Worker identisch) und öffentliche Basis-URL.
   URL_SIGNING_SECRET: z.preprocess((v) => (v === "" ? undefined : v), z.string().min(16).optional()),
   PUBLIC_BASE_URL: z.preprocess((v) => (v === "" ? undefined : v), z.string().url().optional()),
+  // Signing Secret des Linear-Webhooks (ADR-0014); ohne Wert antwortet /webhooks/linear mit 503.
+  LINEAR_WEBHOOK_SECRET: z.preprocess((v) => (v === "" ? undefined : v), z.string().min(16).optional()),
   // Credential Store (ADR-0002): Master-Key entschlüsselt die credential-Tabelle.
   // 32 Byte base64; ohne Wert ist der Store deaktiviert (503 auf den Routen).
   CREDENTIAL_MASTER_KEY: z.preprocess(
