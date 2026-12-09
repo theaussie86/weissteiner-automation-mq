@@ -99,6 +99,7 @@ Endpoints (Admin: `x-admin-key`):
 - `DELETE /admin/credentials/oauth-app/:name` - App löschen (kaskadiert: verknüpfte Tokens werden mitgelöscht)
 - `POST /admin/credentials/google/connect` (`{name, app, scopes[]}`) - liefert `authUrl`, Consent im Browser durchklicken; `app` referenziert eine zuvor angelegte OAuth-App
 - `POST /admin/credentials/shopify/connect` (`{name, app, shop, scopes[]}`) - liefert `authUrl`, Consent im Browser durchklicken; `app` referenziert eine zuvor angelegte OAuth-App
+- `POST /webhooks/linear` - öffentlich, durch `Linear-Signature` geschützt (`LINEAR_WEBHOOK_SECRET`). Label `agent:explore` an einem Ticket legt `factory.explore` im Modus `publish` an (ADR-0014)
 - `GET /credentials/callback/<provider>` - öffentlich, durch single-use State geschützt; Redirect-URI je Provider ist `<PUBLIC_BASE_URL>/credentials/callback/<provider>` (zu hinterlegen in der Google-/Shopify-App)
 
 OAuth-Tokens werden lazy beim Lesen refresht (Row-Lock). Schlägt ein Refresh fehl, steht das Credential

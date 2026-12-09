@@ -15,6 +15,7 @@ import { enqueueJob, parseJobOptions } from "../jobs/enqueue.js";
 import { handleRemoveJob } from "../jobs/remove.js";
 import { createVolumeStorage } from "../storage/index.js";
 import { verifyTempUrl } from "../storage/temp-url.js";
+import { exploreTicket, isFresh, verifyLinearSignature } from "../webhooks/linear.js";
 import {
   CREDENTIAL_NAME_PATTERN,
   deleteCredential,
@@ -107,12 +108,13 @@ function requireAdmin(request: FastifyRequest, reply: FastifyReply): boolean {
 }
 
 app.addHook("onRequest", async (request, reply) => {
-  // /files: HMAC-Signatur (Temp-URL). /credentials/callback: OAuth-State (single-use, Redis).
+  // /webhooks/linear: Linear-Signatur (ADR-0014). /files: HMAC-Signatur (Temp-URL). /credentials/callback: OAuth-State (single-use, Redis).
   if (
     request.url === "/health" ||
     request.url.startsWith("/admin/") ||
     request.url.startsWith("/files/") ||
-    request.url.startsWith("/credentials/callback/")
+    request.url.startsWith("/credentials/callback/") ||
+    request.url === "/webhooks/linear"
   )
     return;
   const auth = request.headers.authorization;
@@ -159,6 +161,8 @@ app.post<{ Body: { name: string; queueScopes: string[] } }>(
     }
   },
 );
+
+const LINEAR_CONSUMER = "linear-webhook";
 
 const TENANT_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
@@ -587,6 +591,44 @@ app.delete<{ Params: { jobId: string }; Querystring: { queue?: string } }>("/job
     onRemoved: (queue, jobId) => archiveCancelled(db, queue, jobId),
   });
   return reply.code(result.status).send(result.body);
+});
+
+// Linear-Webhook (ADR-0014): agent:explore an einem Ticket startet factory.explore im Modus publish.
+// Eigener Scope, weil die Signatur über den rohen Body läuft. Linear erwartet 200 binnen 5 s,
+// alles andere stellt es bis zu dreimal erneut zu.
+await app.register(async (scope) => {
+  scope.addContentTypeParser("application/json", { parseAs: "buffer" }, (_request, body, done) => done(null, body));
+  scope.post<{ Body: Buffer }>("/webhooks/linear", async (request, reply) => {
+    if (!config.LINEAR_WEBHOOK_SECRET) return reply.code(503).send({ error: "Linear webhook not configured" });
+    const signature = request.headers["linear-signature"];
+    if (!verifyLinearSignature(request.body, typeof signature === "string" ? signature : undefined, config.LINEAR_WEBHOOK_SECRET)) {
+      return reply.code(401).send({ error: "Invalid signature" });
+    }
+    const event = JSON.parse(request.body.toString("utf8"));
+    if (!isFresh(event.webhookTimestamp, Date.now())) return reply.code(401).send({ error: "Stale webhook" });
+    const ticket = exploreTicket(event);
+    if (!ticket) return reply.code(200).send({ ignored: true });
+    const jobType = getJobType("factory.explore")!;
+    const payload = jobType.payloadSchema.parse({ tickets: [ticket], mode: "publish" });
+    // Eine jobId je Ticket: doppelte Zustellung oder Label-Wackeln legt keinen zweiten Lauf an.
+    const result = await enqueueJob(
+      getQueue(jobType.queue),
+      jobType.name,
+      { payload, consumer: LINEAR_CONSUMER, tenant: null, callbackUrl: null },
+      { jobId: `explore-${ticket}`, onExisting: "skip" },
+    );
+    request.log.info({ ticket, outcome: result.outcome, jobId: result.job.id }, "linear webhook");
+    if (result.outcome === "enqueued") {
+      await archiveQueued(db, {
+        jobId: result.job.id!,
+        queue: jobType.queue,
+        type: jobType.name,
+        consumer: LINEAR_CONSUMER,
+        payload,
+      });
+    }
+    return reply.code(200).send({ ticket, outcome: result.outcome, jobId: result.job.id });
+  });
 });
 
 await app.listen({ port: config.PORT, host: "0.0.0.0" });
