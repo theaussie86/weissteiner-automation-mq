@@ -1,7 +1,15 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 
-// Linear-Webhook (ADR-0014): Das Label agent:explore an einem Ticket startet einen Explore-Lauf.
+// Linear-Webhook (ADR-0014): Trigger-Labels an einem Ticket starten den passenden Factory-Lauf.
 export const EXPLORE_LABEL = "agent:explore";
+export const IMPLEMENT_LABEL = "agent:implement";
+
+const TRIGGERS = [
+  { label: EXPLORE_LABEL, kind: "explore" },
+  { label: IMPLEMENT_LABEL, kind: "implement" },
+] as const;
+
+export type LinearTrigger = { kind: (typeof TRIGGERS)[number]["kind"]; ticket: string };
 
 // Linear empfiehlt, Zustellungen älter als eine Minute abzulehnen (Replay-Schutz).
 const MAX_AGE_MS = 60_000;
@@ -24,18 +32,28 @@ interface IssueEvent {
   updatedFrom?: { labelIds?: unknown };
 }
 
-// Ticket-Kennung, wenn das Event agent:explore neu an ein Ticket hängt, sonst null.
-// Neu heißt: Ticket mit dem Label angelegt, oder das Label fehlte vor dem Update.
-// Explore nimmt das Label beim Veröffentlichen ab, das löst also keinen zweiten Lauf aus.
-export function exploreTicket(event: IssueEvent): string | null {
-  if (event.type !== "Issue") return null;
+// Alle Factory-Trigger, deren Label neu an ein Ticket gehängt wurde (create oder update).
+// Die Agenten nehmen das jeweilige Trigger-Label beim Abschluss ab, das löst keinen zweiten Lauf aus.
+export function linearTriggers(event: IssueEvent): LinearTrigger[] {
+  if (event.type !== "Issue") return [];
   const identifier = event.data?.identifier;
-  if (typeof identifier !== "string") return null;
+  if (typeof identifier !== "string") return [];
+  if (event.action !== "create" && event.action !== "update") return [];
+  const before =
+    event.action === "update"
+      ? Array.isArray(event.updatedFrom?.labelIds)
+        ? event.updatedFrom.labelIds
+        : null
+      : null;
+  if (event.action === "update" && !before) return [];
   const labels = Array.isArray(event.data?.labels) ? (event.data.labels as { id?: unknown; name?: unknown }[]) : [];
-  const label = labels.find((l) => l.name === EXPLORE_LABEL);
-  if (!label || typeof label.id !== "string") return null;
-  if (event.action === "create") return identifier;
-  if (event.action !== "update") return null;
-  const before = event.updatedFrom?.labelIds;
-  return Array.isArray(before) && !before.includes(label.id) ? identifier : null;
+  const matched: LinearTrigger[] = [];
+  for (const { label: name, kind } of TRIGGERS) {
+    const found = labels.find((l) => l.name === name);
+    if (!found || typeof found.id !== "string") continue;
+    if (!before || !before.includes(found.id)) {
+      matched.push({ kind, ticket: identifier });
+    }
+  }
+  return matched;
 }

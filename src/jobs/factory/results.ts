@@ -24,12 +24,29 @@ export interface CollectDeps {
   notify(job: FinishedJob, outcome: Outcome): void;
   /** Meldet endgültig gescheiterte Läufe, die Factory selbst kann nicht nach Slack schreiben. */
   alert(text: string): Promise<unknown>;
+  /** Reiht nach einem fertigen Implement-Lauf mit Draft-PR automatisch factory.review ein. */
+  enqueueReview?(pr: string): Promise<unknown>;
 }
 
 // Slack-Credential für Fehler der Factory, derselbe Kanal wie die Homelab-Alarme.
 export const FACTORY_SLACK_CREDENTIAL = "slack-homelab";
 
-export async function collectResults({ openJobIds, getJob, archive, notify, alert }: CollectDeps): Promise<void> {
+const PR_URL = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)/;
+
+export function reviewPrFrom(job: Pick<FinishedJob, "name">, outcome: Outcome): string | null {
+  if (job.name !== "factory.implement" || outcome.status !== "completed") return null;
+  const res = outcome.result as { status?: unknown; pr?: unknown } | null;
+  if (!res || res.status !== "done" || typeof res.pr !== "string") return null;
+  return PR_URL.test(res.pr) ? res.pr : null;
+}
+
+export function reviewJobId(pr: string): string | undefined {
+  const m = pr.match(PR_URL);
+  if (!m) return undefined;
+  return `review-${m[1]}-${m[2]}-${m[3]}`.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 200);
+}
+
+export async function collectResults({ openJobIds, getJob, archive, notify, alert, enqueueReview }: CollectDeps): Promise<void> {
   for (const id of await openJobIds()) {
     const job = await getJob(id);
     if (!job) {
@@ -45,7 +62,12 @@ export async function collectResults({ openJobIds, getJob, archive, notify, aler
         : { status: "failed", error: job.failedReason ?? "unbekannter Fehler" };
     await archive(id, outcome);
     notify(job, outcome);
-    if (outcome.status === "failed") await alert(`Factory: ${job.name} (Job ${id}) fehlgeschlagen: ${outcome.error}`.slice(0, 3900));
+    if (outcome.status === "failed") {
+      await alert(`Factory: ${job.name} (Job ${id}) fehlgeschlagen: ${outcome.error}`.slice(0, 3900));
+      continue;
+    }
+    const pr = reviewPrFrom(job, outcome);
+    if (pr && enqueueReview) await enqueueReview(pr);
   }
 }
 

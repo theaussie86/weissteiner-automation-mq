@@ -12,3 +12,5 @@ import "./pinfinity/refresh-pinterest-tokens.js";
 import "./slack/post-message.js";
 import "./agents/document-filing.js";
 import "./factory/explore.js";
+import "./factory/implement.js";
+import "./factory/review.js";
