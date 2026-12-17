@@ -1,8 +1,9 @@
 import { createHmac } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { exploreTicket, isFresh, verifyLinearSignature } from "./linear.js";
+import { isFresh, linearTriggers, verifyLinearSignature } from "./linear.js";
 
 const explore = { id: "l-explore", name: "agent:explore" };
+const implement = { id: "l-implement", name: "agent:implement" };
 const bug = { id: "l-bug", name: "Bug" };
 const issue = (labels: object[]) => ({ identifier: "WEI-45", labels });
 
@@ -29,29 +30,33 @@ describe("isFresh", () => {
   });
 });
 
-describe("exploreTicket", () => {
-  it("startet, wenn das Label beim Update dazukommt", () => {
-    const event = { type: "Issue", action: "update", data: issue([bug, explore]), updatedFrom: { labelIds: ["l-bug"] } };
-    expect(exploreTicket(event)).toBe("WEI-45");
+describe("linearTriggers", () => {
+  it("startet Explore oder Implement, wenn das Label beim Update dazukommt", () => {
+    const exploreEvent = { type: "Issue", action: "update", data: issue([bug, explore]), updatedFrom: { labelIds: ["l-bug"] } };
+    expect(linearTriggers(exploreEvent)).toEqual([{ kind: "explore", ticket: "WEI-45" }]);
+
+    const implEvent = { type: "Issue", action: "update", data: issue([bug, implement]), updatedFrom: { labelIds: ["l-bug", "l-explore"] } };
+    expect(linearTriggers(implEvent)).toEqual([{ kind: "implement", ticket: "WEI-45" }]);
   });
 
   it("startet bei einem neuen Ticket mit dem Label", () => {
-    expect(exploreTicket({ type: "Issue", action: "create", data: issue([explore]) })).toBe("WEI-45");
+    expect(linearTriggers({ type: "Issue", action: "create", data: issue([explore]) })).toEqual([{ kind: "explore", ticket: "WEI-45" }]);
+    expect(linearTriggers({ type: "Issue", action: "create", data: issue([implement]) })).toEqual([{ kind: "implement", ticket: "WEI-45" }]);
   });
 
   it("ignoriert Updates, bei denen das Label schon dran war", () => {
-    const event = { type: "Issue", action: "update", data: issue([explore]), updatedFrom: { labelIds: ["l-explore"] } };
-    expect(exploreTicket(event)).toBeNull();
+    const event = { type: "Issue", action: "update", data: issue([explore, implement]), updatedFrom: { labelIds: ["l-explore", "l-implement"] } };
+    expect(linearTriggers(event)).toEqual([]);
   });
 
   it("ignoriert Updates ohne Label-Änderung", () => {
     const event = { type: "Issue", action: "update", data: issue([explore]), updatedFrom: { title: "alt" } };
-    expect(exploreTicket(event)).toBeNull();
+    expect(linearTriggers(event)).toEqual([]);
   });
 
   it("ignoriert Tickets ohne das Label, andere Typen und remove", () => {
-    expect(exploreTicket({ type: "Issue", action: "create", data: issue([bug]) })).toBeNull();
-    expect(exploreTicket({ type: "Comment", action: "create", data: issue([explore]) })).toBeNull();
-    expect(exploreTicket({ type: "Issue", action: "remove", data: issue([explore]) })).toBeNull();
+    expect(linearTriggers({ type: "Issue", action: "create", data: issue([bug]) })).toEqual([]);
+    expect(linearTriggers({ type: "Comment", action: "create", data: issue([explore]) })).toEqual([]);
+    expect(linearTriggers({ type: "Issue", action: "remove", data: issue([implement]) })).toEqual([]);
   });
 });

@@ -15,7 +15,7 @@ import { enqueueJob, parseJobOptions } from "../jobs/enqueue.js";
 import { handleRemoveJob } from "../jobs/remove.js";
 import { createVolumeStorage } from "../storage/index.js";
 import { verifyTempUrl } from "../storage/temp-url.js";
-import { exploreTicket, isFresh, verifyLinearSignature } from "../webhooks/linear.js";
+import { isFresh, linearTriggers, verifyLinearSignature } from "../webhooks/linear.js";
 import {
   CREDENTIAL_NAME_PATTERN,
   deleteCredential,
@@ -593,7 +593,7 @@ app.delete<{ Params: { jobId: string }; Querystring: { queue?: string } }>("/job
   return reply.code(result.status).send(result.body);
 });
 
-// Linear-Webhook (ADR-0014): agent:explore an einem Ticket startet factory.explore im Modus publish.
+// Linear-Webhook (ADR-0014): agent:explore startet factory.explore, agent:implement startet factory.implement (jeweils publish).
 // Eigener Scope, weil die Signatur über den rohen Body läuft. Linear erwartet 200 binnen 5 s,
 // alles andere stellt es bis zu dreimal erneut zu.
 await app.register(async (scope) => {
@@ -606,28 +606,34 @@ await app.register(async (scope) => {
     }
     const event = JSON.parse(request.body.toString("utf8"));
     if (!isFresh(event.webhookTimestamp, Date.now())) return reply.code(401).send({ error: "Stale webhook" });
-    const ticket = exploreTicket(event);
-    if (!ticket) return reply.code(200).send({ ignored: true });
-    const jobType = getJobType("factory.explore")!;
-    const payload = jobType.payloadSchema.parse({ tickets: [ticket], mode: "publish" });
-    // Eine jobId je Ticket: doppelte Zustellung oder Label-Wackeln legt keinen zweiten Lauf an.
-    const result = await enqueueJob(
-      getQueue(jobType.queue),
-      jobType.name,
-      { payload, consumer: LINEAR_CONSUMER, tenant: null, callbackUrl: null },
-      { jobId: `explore-${ticket}`, onExisting: "skip" },
-    );
-    request.log.info({ ticket, outcome: result.outcome, jobId: result.job.id }, "linear webhook");
-    if (result.outcome === "enqueued") {
-      await archiveQueued(db, {
-        jobId: result.job.id!,
-        queue: jobType.queue,
-        type: jobType.name,
-        consumer: LINEAR_CONSUMER,
-        payload,
-      });
+    const triggers = linearTriggers(event);
+    if (!triggers.length) return reply.code(200).send({ ignored: true });
+    const results = [];
+    for (const { kind, ticket } of triggers) {
+      const jobType = getJobType(kind === "explore" ? "factory.explore" : "factory.implement")!;
+      const payload = jobType.payloadSchema.parse(
+        kind === "explore" ? { tickets: [ticket], mode: "publish" } : { ticket, mode: "publish" },
+      );
+      // Eine jobId je Ticket und Phase: doppelte Zustellung oder Label-Wackeln legt keinen zweiten Lauf an.
+      const result = await enqueueJob(
+        getQueue(jobType.queue),
+        jobType.name,
+        { payload, consumer: LINEAR_CONSUMER, tenant: null, callbackUrl: null },
+        { jobId: `${kind}-${ticket}`, onExisting: "skip" },
+      );
+      request.log.info({ kind, ticket, outcome: result.outcome, jobId: result.job.id }, "linear webhook");
+      if (result.outcome === "enqueued") {
+        await archiveQueued(db, {
+          jobId: result.job.id!,
+          queue: jobType.queue,
+          type: jobType.name,
+          consumer: LINEAR_CONSUMER,
+          payload,
+        });
+      }
+      results.push({ kind, ticket, outcome: result.outcome, jobId: result.job.id });
     }
-    return reply.code(200).send({ ticket, outcome: result.outcome, jobId: result.job.id });
+    return reply.code(200).send(results.length === 1 ? results[0] : { results });
   });
 });
 

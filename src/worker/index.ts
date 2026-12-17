@@ -3,7 +3,7 @@ import pg from "pg";
 import { loadConfig } from "../config.js";
 import { createRedis } from "../redis.js";
 import { createQueues, FACTORY_QUEUE } from "../queues.js";
-import { collectResults, FACTORY_SLACK_CREDENTIAL, pgArchive } from "../jobs/factory/results.js";
+import { collectResults, FACTORY_SLACK_CREDENTIAL, pgArchive, reviewJobId } from "../jobs/factory/results.js";
 import { getJobType } from "../jobs/registry.js";
 import { CLEANUP_JOB_NAME } from "../jobs/cleanup.js";
 import { archiveFinished, archiveQueued } from "../archive.js";
@@ -192,6 +192,10 @@ const collectTimer =
       notify: (job, outcome) =>
         notifyCallback(FACTORY_QUEUE, { name: job.name, ...(job.id && { id: job.id }), ...(job.data && { data: job.data }) }, outcome),
       alert: (text) => jobContext(undefined).enqueue("slack.post-message", { slackCredential: FACTORY_SLACK_CREDENTIAL, text }),
+      enqueueReview: (pr) => {
+        const jobId = reviewJobId(pr);
+        return jobContext(undefined).enqueue("factory.review", { pr, mode: "publish" }, jobId ? { jobId, onExisting: "skip" } : undefined);
+      },
     })
       .catch((err: Error) => console.error(JSON.stringify({ event: "factory.collect.error", error: err.message })))
       .finally(() => {
